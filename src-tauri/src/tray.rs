@@ -17,6 +17,8 @@
 //! 菜单项里的「显示主窗口」放在最上面也是刻意的：托盘最容易踩的坑就是
 //! "窗口没了、不知道从哪儿找回"，把它放在第一条对应用户的直觉。
 
+use std::sync::Mutex;
+
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
@@ -36,10 +38,100 @@ mod id {
     pub const RESTART_ALL: &str = "restart-all";
     pub const RESTART: &str = "restart";
     pub const STOP: &str = "stop";
+    pub const DATA_DIR: &str = "data-dir";
     pub const DIAGNOSTICS: &str = "diagnostics";
     pub const CHECK_UPDATE: &str = "check-update";
     pub const SETTINGS: &str = "settings";
     pub const QUIT: &str = "quit";
+}
+
+/// 需要按状态启停的菜单项句柄。
+///
+/// 全局保存是因为菜单项只在 `build` 时创建一次，
+/// 而启停状态会在**之后任意时刻**的状态变更中更新。
+/// `MenuItem` 内部是引用计数，克隆与菜单里的是同一个对象。
+struct MenuHandles {
+    open_browser: MenuItem<tauri::Wry>,
+    stop: MenuItem<tauri::Wry>,
+}
+
+static MENU_HANDLES: Mutex<Option<MenuHandles>> = Mutex::new(None);
+
+/// 托盘的展示状态：后端状态文本 + 运行中的会话数。
+///
+/// 两者来自不同线程（状态机 worker / 事件流线程），
+/// 各自只更新自己那半，渲染 tooltip 时合并——
+/// 互不覆盖，这正是当初把 `set_status` 做成"每次全量覆盖"会踩的坑。
+#[derive(Default)]
+struct TrayText {
+    state: String,
+    /// 运行中的会话数（`None` = 未知/事件流未连上，不显示）
+    running: Option<u32>,
+}
+
+static TRAY_TEXT: Mutex<TrayText> = Mutex::new(TrayText {
+    state: String::new(),
+    running: None,
+});
+
+/// 重渲染托盘提示文字（读 [`TRAY_TEXT`] 合并两半信息）
+fn render_tooltip(app: &AppHandle) {
+    let text = {
+        let t = TRAY_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+        match (t.state.is_empty(), t.running) {
+            (true, None) => return,
+            (true, Some(n)) => format!("{n} 个会话运行中"),
+            (false, None) => t.state.clone(),
+            (false, Some(n)) => format!("{} · {n} 个会话运行中", t.state),
+        }
+    };
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(format!("DSH Shell · {text}")));
+    }
+}
+
+/// 把后端状态同步到托盘：提示文字 + 菜单项可用性。
+///
+/// 由 [`crate::shell::set_state`]（所有状态转换的唯一收口）调用。
+///
+/// 可以安全地在后台线程调用：Tauri 内部的 `set_tooltip` / `set_enabled`
+/// 会自行把操作转投到主线程，而状态变更恰恰大都发生在
+/// 启动/自愈的 worker 线程上。
+pub fn sync_state(app: &AppHandle, state: &crate::state::BackendState) {
+    {
+        let mut t = TRAY_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+        t.state = shell::state_label(state).to_string();
+    }
+    render_tooltip(app);
+
+    // 菜单启停：只有"我们拉起的后端正在运行"时，
+    // 「停止后端」才点得动；「用浏览器打开」则需要就绪。
+    // 复用外部实例模式（owned=false）没有属于我们的子进程，"停止"无从谈起。
+    let owned_running = matches!(
+        state,
+        crate::state::BackendState::Ready { owned: true, .. }
+    );
+    let ready = state.is_ready();
+    let handles = MENU_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(h) = handles.as_ref() {
+        let _ = h.open_browser.set_enabled(ready);
+        let _ = h.stop.set_enabled(owned_running);
+    }
+}
+
+/// 事件流线程报告的运行中会话数（进托盘悬停提示）。
+///
+/// `notify` 的监听器本来就全量跟踪每个会话的 running 值——
+/// 此前只用来做完成边沿检测，这里顺手把计数透出来。
+pub fn set_running_count(app: &AppHandle, n: u32) {
+    {
+        let mut t = TRAY_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+        if t.running == Some(n) {
+            return; // 没变化就不动托盘，避免无意义的系统调用
+        }
+        t.running = Some(n);
+    }
+    render_tooltip(app);
 }
 
 /// 创建托盘图标与右键菜单。
@@ -53,10 +145,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     };
 
     let show = item(id::SHOW, "显示主窗口", true)?;
-    let open_browser = item(id::OPEN_BROWSER, "用浏览器打开", true)?;
+    let open_browser = item(id::OPEN_BROWSER, "用浏览器打开", false)?;
     let restart_all = item(id::RESTART_ALL, "重启前后端", true)?;
     let restart = item(id::RESTART, "重启后端", true)?;
-    let stop = item(id::STOP, "停止后端", true)?;
+    let stop = item(id::STOP, "停止后端", false)?;
+    let data_dir = item(id::DATA_DIR, "打开数据目录", true)?;
     let diagnostics = item(id::DIAGNOSTICS, "诊断…", true)?;
     // 名字里带「DSH」是刻意的：它检查的是 DSH 本体的版本，
     // 不是壳自己。参考项目这个菜单项叫「检查更新(DSH)」但实际查的是壳的
@@ -79,6 +172,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             &stop,
             &open_browser,
             &sep2,
+            &data_dir,
             &diagnostics,
             &check_update,
             &settings,
@@ -86,6 +180,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             &quit,
         ],
     )?;
+
+    // 初始状态与"后端未启动"一致：两项默认禁用，
+    // 等第一次 sync_state 修正（克隆存进全局，与菜单共享同一对象）
+    *MENU_HANDLES.lock().unwrap_or_else(|e| e.into_inner()) = Some(MenuHandles {
+        open_browser: open_browser.clone(),
+        stop: stop.clone(),
+    });
 
     // ---- 图标本体 ----------------------------------------------------------
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
@@ -151,6 +252,13 @@ fn dispatch(app: &AppHandle, menu_id: &str) {
 
         id::STOP => {
             crate::stop_backend_impl(app);
+        }
+
+        id::DATA_DIR => {
+            // 找日志、配置文件是高频操作，给托盘一个直达入口
+            if let Err(e) = crate::reveal_data_dir_impl(app) {
+                logging::warn("从托盘打开数据目录失败", e);
+            }
         }
 
         id::DIAGNOSTICS => open_panel(app, "diagnostics"),
@@ -220,17 +328,4 @@ fn spawn_backend_restart(app: AppHandle, restart: bool) {
 /// —— 这比"关不干净"严重得多。
 pub fn is_available(app: &AppHandle) -> bool {
     app.tray_by_id(TRAY_ID).is_some()
-}
-
-/// 把后端状态同步到托盘提示文字。
-///
-/// 悬停看一眼就知道后端是"已就绪"还是"启动失败"，不必先把窗口叫出来。
-///
-/// 可以安全地在后台线程调用：Tauri 内部的 `set_tooltip` 会自行
-/// 把操作转投到主线程（`run_item_main_thread!`），
-/// 而状态变更恰恰大都发生在启动/自愈的 worker 线程上。
-pub fn set_status(app: &AppHandle, text: &str) {
-    if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let _ = tray.set_tooltip(Some(format!("DSH Shell · {text}")));
-    }
 }

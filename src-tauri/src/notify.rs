@@ -113,12 +113,42 @@ mod imp {
     /// 集合不能跟着无限长大。
     const UNKNOWN_TYPE_LOG_LIMIT: usize = 100;
 
+    /// 进程级未知事件清单（供诊断报告导出）。
+    ///
+    /// `Listener` 里那份去重集合只用于**日志**判重——日志是环形缓冲，
+    /// "只记一次"的那条很容易被滚出去。诊断报告需要一份更持久的清单：
+    /// DSH 升级新增了事件类型时，一眼就能在这里看到名字。
+    static UNKNOWN_EVENTS: std::sync::OnceLock<Mutex<Vec<String>>> = std::sync::OnceLock::new();
+
+    fn unknown_events() -> &'static Mutex<Vec<String>> {
+        UNKNOWN_EVENTS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// 诊断报告用：本进程见过的未知事件类型（排序去重）。
+    pub fn unknown_events_for_diagnostics() -> Vec<String> {
+        unknown_events()
+            .lock()
+            .map(|v| {
+                let mut out = v.clone();
+                out.sort();
+                out.dedup();
+                out
+            })
+            .unwrap_or_default()
+    }
+
     impl Listener {
         /// 记下一个未知事件类型，返回"是不是第一次见"（也就是**该不该写日志**）。
         ///
         /// 抽成方法是为了能直接单测 —— 事件处理主链路需要 `AppHandle`，
         /// 在单元测试里构造不出来。
         fn note_unknown_type(&mut self, kind: &str) -> bool {
+            // 同步进进程级清单（同样封顶）：日志那一条可能被滚出环形缓冲
+            if let Ok(mut v) = unknown_events().lock() {
+                if v.len() < UNKNOWN_TYPE_LOG_LIMIT && !v.iter().any(|s| s == kind) {
+                    v.push(kind.to_string());
+                }
+            }
             if self.logged_unknown.len() >= UNKNOWN_TYPE_LOG_LIMIT {
                 return false;
             }
@@ -187,12 +217,14 @@ mod imp {
 
         if with_open_action {
             let handle = app.clone();
-            // 「明白」按钮不额外处理：任意操作按钮点击都会收起横幅
             builder = builder
                 .add_button("打开窗口", "open")
                 .add_button("知道了", "ack")
                 .on_activated(move |action| {
-                    if action.as_deref() == Some("open") {
+                    // 点通知**本体**（action 为 None）与点「打开窗口」一样唤回
+                    // ——这是用户点通知时最常见的意图；此前 None 什么都不做，
+                    // 点了没反应，等于白点。「知道了」按钮只收起横幅，不打扰。
+                    if action.is_none() || action.as_deref() == Some("open") {
                         crate::tray::show_main_window(&handle);
                     }
                     Ok(())
@@ -515,15 +547,31 @@ mod imp {
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                if let Some(finished) = handle_emit(state, event, &args) {
-                    on_session_finished(app, state, port, cookie, &finished);
+                match handle_emit(state, event, &args) {
+                    EmitOutcome::Nothing => {}
+                    EmitOutcome::Finished(id) => {
+                        on_session_finished(app, state, port, cookie, &id)
+                    }
+                    EmitOutcome::Started(id) => {
+                        on_session_started(app, state, port, cookie, &id)
+                    }
+                    EmitOutcome::Errored {
+                        session_id,
+                        summary,
+                    } => on_session_error(app, state, port, cookie, &session_id, &summary),
                 }
+                // 运行中会话数同步到托盘悬停提示。
+                // 基线本来就全量跟踪每个会话的 running 值，这里只是把它透出去。
+                crate::tray::set_running_count(app, running_count(state));
                 true
             }
             // 旁观者义务：审批等 waterfall 必须立刻弃权，否则真实浏览器端
             // 的流程会被我们卡死（见模块文档）
             Some("waterfall") => {
                 abstain_waterfall(state, port, cookie, item);
+                // 弃权之后提醒用户：任务此刻被卡住等人操作了。
+                // 弃权与提醒并不冲突——我们只是"不参与表决"，不是替用户决定。
+                maybe_notify_waterfall(app, item);
                 true
             }
             // 服务端撤销某次 waterfall，无需处理
@@ -532,21 +580,42 @@ mod imp {
         }
     }
 
-    /// 处理一条 emit 事件，返回"要通知完成的会话 id"（`None` = 不通知）。
+    /// 一条 emit 事件的处理结论。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum EmitOutcome {
+        /// 不需要动作
+        Nothing,
+        /// true→false 边沿：会话跑完了
+        Finished(String),
+        /// false→true 边沿：会话开始跑了
+        Started(String),
+        /// 会话出错（附 sessionId 与一行错误摘要）
+        Errored { session_id: String, summary: String },
+    }
+
+    /// 处理一条 emit 事件。
     ///
-    /// 抽成无 `AppHandle` 的纯逻辑是为了可直接单测边沿判定。
-    fn handle_emit(state: &Shared, event: &str, args: &[Value]) -> Option<String> {
+    /// 抽成无 `AppHandle` 的纯逻辑是为了可直接单测边沿判定与参数解析。
+    fn handle_emit(state: &Shared, event: &str, args: &[Value]) -> EmitOutcome {
         match event {
             // 签名（dsh-api-session-controller）：'api-session/status'(sessionId, running)
-            "api-session/status" => {
-                let id = args.first()?.as_str()?;
-                let running = args.get(1)?.as_bool()?;
-                edge_detect(state, id, running)
-            }
+            "api-session/status" => match parse_status_args(args) {
+                Some((id, running)) => edge_detect(state, &id, running),
+                None => EmitOutcome::Nothing,
+            },
+            // 签名未经真实环境验证，尽量宽容地解析（见 parse_error_args）
+            "api-session/error" => match parse_error_args(args) {
+                Some((session_id, summary)) => EmitOutcome::Errored { session_id, summary },
+                None => EmitOutcome::Nothing,
+            },
             // 签名：'api-session/added'(summary)，summary 里有 sessionId/running/投影
             "api-session/added" => {
-                let summary = args.first()?;
-                let id = summary.get("sessionId").and_then(|v| v.as_str())?;
+                let Some(summary) = args.first() else {
+                    return EmitOutcome::Nothing;
+                };
+                let Some(id) = summary.get("sessionId").and_then(|v| v.as_str()) else {
+                    return EmitOutcome::Nothing;
+                };
                 let running = summary
                     .get("running")
                     .and_then(|v| v.as_bool())
@@ -556,20 +625,22 @@ mod imp {
                 if let Some(title) = display_title(summary) {
                     l.titles.insert(id.to_string(), title);
                 }
-                None
+                EmitOutcome::Nothing
             }
             // 签名：'api-session/removed'(sessionId)
             "api-session/removed" => {
-                let id = args.first()?.as_str()?;
+                let Some(id) = args.first().and_then(|v| v.as_str()) else {
+                    return EmitOutcome::Nothing;
+                };
                 let mut l = state.lock().unwrap_or_else(|e| e.into_inner());
                 l.baseline.remove(id);
                 l.titles.remove(id);
-                None
+                EmitOutcome::Nothing
             }
             other => {
                 // 已知但不需要处理的类型直接略过，省掉一次加锁
                 if is_known_ignored(other) {
-                    return None;
+                    return EmitOutcome::Nothing;
                 }
                 // 未知类型只记**一次**，用于 DSH 升级后排查事件格式变化
                 let first_sighting = {
@@ -579,24 +650,96 @@ mod imp {
                 if first_sighting {
                     logging::info("收到未处理的事件类型", format!("{other}（同类型只记这一次）"));
                 }
-                None
+                EmitOutcome::Nothing
             }
         }
     }
 
-    /// true→false 边沿检测。返回 `Some(id)` 表示该通知"任务完成"。
+    /// `api-session/status` 的参数兼容层。
+    ///
+    /// 已知签名是位置参数 `(sessionId, running)`；同时兼容对象形态
+    /// `{sessionId, running}`——按位置硬取的话，对面一改形状就会
+    /// **静默失效**（通知从此全灭、还不报任何错），这里收口成一处。
+    fn parse_status_args(args: &[Value]) -> Option<(String, bool)> {
+        match args.first()? {
+            Value::String(id) => {
+                let running = args.get(1)?.as_bool()?;
+                Some((id.clone(), running))
+            }
+            Value::Object(o) => {
+                let id = o.get("sessionId")?.as_str()?.to_string();
+                let running = o.get("running")?.as_bool()?;
+                Some((id, running))
+            }
+            _ => None,
+        }
+    }
+
+    /// `api-session/error` 的参数解析（签名未经真实环境验证，尽量宽容）：
+    /// 兼容 `(sessionId, errorPayload)` 位置参数与 `{sessionId, ...}` 对象形态。
+    /// 错误正文优先取 message/error 等字段，退化为整个载荷的紧凑 JSON（截断）。
+    fn parse_error_args(args: &[Value]) -> Option<(String, String)> {
+        let first = args.first()?;
+        match first {
+            Value::String(id) => {
+                let summary = args
+                    .get(1)
+                    .map(error_summary)
+                    .unwrap_or_else(|| "(无错误详情)".into());
+                Some((id.clone(), summary))
+            }
+            Value::Object(o) => {
+                let id = o.get("sessionId")?.as_str()?.to_string();
+                let summary = o
+                    .get("error")
+                    .or_else(|| o.get("message"))
+                    .map(error_summary)
+                    .unwrap_or_else(|| "(无错误详情)".into());
+                Some((id, summary))
+            }
+            _ => None,
+        }
+    }
+
+    /// 把一个错误载荷压成一行可读文本。
+    fn error_summary(v: &Value) -> String {
+        match v {
+            Value::String(s) => truncate_line(s),
+            Value::Object(o) => {
+                for k in ["message", "error", "code", "detail"] {
+                    if let Some(Value::String(s)) = o.get(k) {
+                        if !s.trim().is_empty() {
+                            return truncate_line(s);
+                        }
+                    }
+                }
+                truncate_json(v)
+            }
+            other => truncate_json(other),
+        }
+    }
+
+    /// 双向边沿检测：true→false 通知"完成"，false→true 通知"开始"。
     ///
     /// `previous` 为 `None` 说明这条只是建立基线（快照播种或首次见到），
     /// 不是迁移，绝不触发。
-    fn edge_detect(state: &Shared, id: &str, running: bool) -> Option<String> {
+    fn edge_detect(state: &Shared, id: &str, running: bool) -> EmitOutcome {
         let mut l = state.lock().unwrap_or_else(|e| e.into_inner());
         let previous = l.baseline.get(id).copied().flatten();
         l.baseline.insert(id.to_string(), Some(running));
         if previous == Some(true) && !running {
-            Some(id.to_string())
+            EmitOutcome::Finished(id.to_string())
+        } else if previous == Some(false) && running {
+            EmitOutcome::Started(id.to_string())
         } else {
-            None
+            EmitOutcome::Nothing
         }
+    }
+
+    /// 当前基线里 running == true 的会话数（托盘悬停提示用）。
+    fn running_count(state: &Shared) -> u32 {
+        let l = state.lock().unwrap_or_else(|e| e.into_inner());
+        l.baseline.values().filter(|v| **v == Some(true)).count() as u32
     }
 
     /// 对一次 waterfall 事件回"弃权"。
@@ -643,13 +786,14 @@ mod imp {
     ///
     /// 名单来自 `API_REMOTE_FORWARDED_EVENTS`——不在名单里的才会走到
     /// "未知类型"日志，正好把 DSH 升级新增事件的信号暴露出来。
+    /// 注意 `api-session/error` 曾在本名单里，现已被移出并单独处理
+    /// （会话出错值得让用户知道，见 [`on_session_error`]）。
     fn is_known_ignored(event: &str) -> bool {
         matches!(
             event,
             "agent-preset/selected"
                 | "approval/request" // waterfall 模式，正常以 waterfall 帧出现，防御性列出
                 | "api-session/activity"
-                | "api-session/error"
                 | "commands/change"
                 | "credentials/reference-updated"
                 | "goal/activation-changed"
@@ -675,17 +819,8 @@ mod imp {
         if !enabled {
             return;
         }
-
-        // 用户正看着就不用打扰。三个条件缺一不可：
-        // 只看 `is_visible()` 会漏掉"最小化"（最小化时它仍是 true），
-        // 而没有 `is_focused` 则会在窗口被别的程序挡住时误判为"在看"。
-        if let Some(window) = app.get_window(crate::chat::MAIN_WINDOW) {
-            let visible = window.is_visible().unwrap_or(false);
-            let minimized = window.is_minimized().unwrap_or(false);
-            let focused = window.is_focused().unwrap_or(false);
-            if visible && !minimized && focused {
-                return;
-            }
+        if user_is_watching(app) {
+            return;
         }
 
         let title = cached_title(state, session_id)
@@ -696,6 +831,133 @@ mod imp {
             format!("{}（{session_id}）", title),
         );
         toast(app, "任务已完成", &title, true);
+    }
+
+    /// 一个会话开始跑了。
+    ///
+    /// 默认关闭（`notify_on_start`）："开始跑"通常不需要打扰，
+    /// "跑完了/出错了/等你审批"才是值得抬手看的时刻。
+    fn on_session_started(app: &AppHandle, state: &Shared, port: u16, cookie: &str, session_id: &str) {
+        let enabled = app
+            .try_state::<Shell>()
+            .map(|s| s.settings().notify_on_start)
+            .unwrap_or(false);
+        if !enabled || user_is_watching(app) {
+            return;
+        }
+
+        let title = cached_title(state, session_id)
+            .or_else(|| fetch_title(port, cookie, session_id))
+            .unwrap_or_else(|| "DSH 会话".to_string());
+        logging::info(
+            "会话已开始运行，发送通知",
+            format!("{}（{session_id}）", title),
+        );
+        // 开始跑通常不需要立刻跳过去，不带「打开窗口」按钮
+        toast(app, "任务已开始", &title, false);
+    }
+
+    /// 一个会话出错了。
+    fn on_session_error(
+        app: &AppHandle,
+        state: &Shared,
+        port: u16,
+        cookie: &str,
+        session_id: &str,
+        summary: &str,
+    ) {
+        let enabled = app
+            .try_state::<Shell>()
+            .map(|s| s.settings().notify_on_error)
+            .unwrap_or(true);
+        if !enabled || user_is_watching(app) {
+            return;
+        }
+
+        let title = cached_title(state, session_id)
+            .or_else(|| fetch_title(port, cookie, session_id))
+            .unwrap_or_else(|| "DSH 会话".to_string());
+        let body = if summary.trim().is_empty() {
+            title.clone()
+        } else {
+            format!("{title}\n{summary}")
+        };
+        logging::info(
+            "会话出错，发送通知",
+            format!("{}（{session_id}）：{summary}", title),
+        );
+        toast(app, "任务出错", &body, true);
+    }
+
+    /// waterfall（审批请求 / 用户提问）到达后的用户提醒。
+    ///
+    /// 前提是 [`abstain_waterfall`] 已经回了弃权——提醒与弃权并不冲突：
+    /// 我们只是"不参与表决"，让真实浏览器端继续走它自己的流程，
+    /// 同时让不在屏幕前的人知道"任务卡住等人了"。
+    ///
+    /// 该帧的确切形状未经真实环境验证，本函数对载荷只做**尽力提取**，
+    /// 提不到就退化为事件种类名，绝不让解析失败影响弃权流程。
+    fn maybe_notify_waterfall(app: &AppHandle, item: &Value) {
+        let enabled = app
+            .try_state::<Shell>()
+            .map(|s| s.settings().notify_on_approval)
+            .unwrap_or(true);
+        if !enabled || user_is_watching(app) {
+            return;
+        }
+
+        let event_kind = item.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        let kind_label = match event_kind {
+            "approval/request" => "等待你的审批",
+            "user-questions/request" => "模型向你提问",
+            _ => "等待你的操作",
+        };
+        let summary = waterfall_summary(item);
+        let body = if summary.is_empty() {
+            kind_label.to_string()
+        } else {
+            format!("{kind_label}：{summary}")
+        };
+        logging::info("任务等待用户操作，发送通知", body.clone());
+        toast(app, "DSH 任务需要你", &body, true);
+    }
+
+    /// 从 waterfall 帧里尽力提取一句可读正文（拿不到就为空）。
+    fn waterfall_summary(item: &Value) -> String {
+        const CANDIDATES: &[&str] = &[
+            "/args/0/title",
+            "/args/0/question",
+            "/args/0/prompt",
+            "/args/0/message",
+            "/title",
+            "/question",
+            "/prompt",
+            "/message",
+        ];
+        for p in CANDIDATES {
+            if let Some(Value::String(s)) = item.pointer(p) {
+                if !s.trim().is_empty() {
+                    return truncate_line(s);
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// 用户是否正看着主窗口（可见 且 未最小化 且 处于前台）。
+    ///
+    /// 三个条件缺一不可：只看 `is_visible()` 会漏掉"最小化"
+    /// （最小化时它仍是 true），没有 `is_focused` 则会在窗口被
+    /// 其它程序挡住时误判为"在看"。
+    fn user_is_watching(app: &AppHandle) -> bool {
+        if let Some(window) = app.get_window(crate::chat::MAIN_WINDOW) {
+            let visible = window.is_visible().unwrap_or(false);
+            let minimized = window.is_minimized().unwrap_or(false);
+            let focused = window.is_focused().unwrap_or(false);
+            visible && !minimized && focused
+        } else {
+            false
+        }
     }
 
     /// 从缓存取会话标题。
@@ -768,6 +1030,19 @@ mod imp {
         }
     }
 
+    /// 把一行文本截到合理长度（通知正文、错误摘要都用）。
+    ///
+    /// 按字符截断而不是按字节：中文在字节边界上硬切会产生乱码。
+    fn truncate_line(s: &str) -> String {
+        let s = s.trim();
+        if s.chars().count() > 120 {
+            let head: String = s.chars().take(120).collect();
+            format!("{head}…")
+        } else {
+            s.to_string()
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -777,17 +1052,19 @@ mod imp {
             assert_ne!(next_rpc_id(), next_rpc_id());
         }
 
-        #[test]
-        fn known_ignored_types_are_recognised() {
-            assert!(is_known_ignored("api-session/activity"));
-            assert!(is_known_ignored("settings/document-updated"));
-            // 这三个是通知功能的核心输入，绝不能进忽略名单
-            assert!(!is_known_ignored("api-session/status"));
-            assert!(!is_known_ignored("api-session/added"));
-            assert!(!is_known_ignored("api-session/removed"));
-            // 未知类型必须返回 false，这样它才会被记进日志
-            assert!(!is_known_ignored("brand-new/event"));
-        }
+    #[test]
+    fn known_ignored_types_are_recognised() {
+        assert!(is_known_ignored("api-session/activity"));
+        assert!(is_known_ignored("settings/document-updated"));
+        // 这三个是通知功能的核心输入，绝不能进忽略名单
+        assert!(!is_known_ignored("api-session/status"));
+        assert!(!is_known_ignored("api-session/added"));
+        assert!(!is_known_ignored("api-session/removed"));
+        // error 已被移出白名单单独处理（会话出错要让用户知道）
+        assert!(!is_known_ignored("api-session/error"));
+        // 未知类型必须返回 false，这样它才会被记进日志
+        assert!(!is_known_ignored("brand-new/event"));
+    }
 
         /// 未知事件类型只记一次。
         #[test]
@@ -816,24 +1093,33 @@ mod imp {
             assert_eq!(l.logged_unknown.len(), UNKNOWN_TYPE_LOG_LIMIT);
         }
 
-        /// 边沿判定全生命周期：播种不算边沿、true→false 才通知、
-        /// 重复 false 不通知、再跑一轮再完成再通知。
+        /// 边沿判定全生命周期：播种不算边沿、true→false 通知完成、
+        /// false→true 通知开始、重复同值不通知、再跑一轮再完成再通知。
         #[test]
         fn completion_is_only_edge_true_to_false() {
             let state: Shared = Mutex::new(Listener::default());
             let id = "session-1";
 
             // 播种：false（空闲）——None→Some 不是边沿
-            assert_eq!(edge_detect(&state, id, false), None);
-            // 开跑：false→true 不通知
-            assert_eq!(edge_detect(&state, id, true), None);
-            // 跑完：true→false 通知
-            assert_eq!(edge_detect(&state, id, false).as_deref(), Some(id));
+            assert_eq!(edge_detect(&state, id, false), EmitOutcome::Nothing);
+            // 开跑：false→true = 开始边沿
+            assert_eq!(
+                edge_detect(&state, id, true),
+                EmitOutcome::Started(id.to_string())
+            );
+            // 跑完：true→false = 完成边沿
+            assert_eq!(
+                edge_detect(&state, id, false),
+                EmitOutcome::Finished(id.to_string())
+            );
             // 重复 false：不通知
-            assert_eq!(edge_detect(&state, id, false), None);
+            assert_eq!(edge_detect(&state, id, false), EmitOutcome::Nothing);
             // 再跑一轮、再完成：再通知
-            assert_eq!(edge_detect(&state, id, true), None);
-            assert_eq!(edge_detect(&state, id, false).as_deref(), Some(id));
+            assert_eq!(edge_detect(&state, id, true), EmitOutcome::Started(id.to_string()));
+            assert_eq!(
+                edge_detect(&state, id, false),
+                EmitOutcome::Finished(id.to_string())
+            );
         }
 
         /// added 事件会建立基线并缓存标题；removed 会清掉两者。
@@ -846,37 +1132,147 @@ mod imp {
                 "projections": { "values": { "title": "我的任务" } }
             });
 
-            assert_eq!(handle_emit(&state, "api-session/added", &[summary]), None);
+            assert_eq!(
+                handle_emit(&state, "api-session/added", &[summary]),
+                EmitOutcome::Nothing
+            );
             {
                 let l = state.lock().unwrap();
                 assert_eq!(l.baseline.get("s-1"), Some(&Some(true)));
                 assert_eq!(l.titles.get("s-1").map(String::as_str), Some("我的任务"));
             }
+            // 注意：running_count 内部也要拿同一把锁，绝不能放在上面的
+            // 持锁块里调用——同线程重入 std::sync::Mutex 会直接死锁
+            // （这里写的第一版正是这么卡的）。
+            assert_eq!(running_count(&state), 1, "播种的运行中会话应计入计数");
 
-            // 建基线后跑完：应判为边沿（added 的 running=true 充当起点）
+            // 建基线后跑完：应判为完成边沿（added 的 running=true 充当起点）
             let removed = json!("s-1");
-            assert_eq!(edge_detect(&state, "s-1", false).as_deref(), Some("s-1"));
-            assert_eq!(handle_emit(&state, "api-session/removed", &[removed]), None);
-            let l = state.lock().unwrap();
-            assert!(!l.baseline.contains_key("s-1"));
-            assert!(!l.titles.contains_key("s-1"));
+            assert_eq!(
+                edge_detect(&state, "s-1", false),
+                EmitOutcome::Finished("s-1".to_string())
+            );
+            assert_eq!(
+                handle_emit(&state, "api-session/removed", &[removed]),
+                EmitOutcome::Nothing
+            );
+            {
+                let l = state.lock().unwrap();
+                assert!(!l.baseline.contains_key("s-1"));
+                assert!(!l.titles.contains_key("s-1"));
+            }
+            // 同上：不能在持有 l 的作用域内调用（会重入死锁）
+            assert_eq!(running_count(&state), 0);
         }
 
         /// 缺参数 / 形状不对的事件帧必须被安全忽略，绝不 panic。
         #[test]
         fn malformed_emit_frames_are_ignored() {
             let state: Shared = Mutex::new(Listener::default());
-            assert_eq!(handle_emit(&state, "api-session/status", &[]), None);
+            assert_eq!(handle_emit(&state, "api-session/status", &[]), EmitOutcome::Nothing);
             assert_eq!(
                 handle_emit(&state, "api-session/status", &[json!("s-1")]),
-                None
+                EmitOutcome::Nothing
             );
             assert_eq!(
                 handle_emit(&state, "api-session/status", &[json!("s-1"), json!("yes")]),
-                None
+                EmitOutcome::Nothing
             );
-            assert_eq!(handle_emit(&state, "api-session/removed", &[]), None);
-            assert_eq!(handle_emit(&state, "api-session/added", &[json!({})]), None);
+            assert_eq!(handle_emit(&state, "api-session/removed", &[]), EmitOutcome::Nothing);
+            assert_eq!(
+                handle_emit(&state, "api-session/added", &[json!({})]),
+                EmitOutcome::Nothing
+            );
+            assert_eq!(
+                handle_emit(&state, "api-session/error", &[]),
+                EmitOutcome::Nothing
+            );
+            assert_eq!(
+                handle_emit(&state, "api-session/error", &[json!(42)]),
+                EmitOutcome::Nothing
+            );
+        }
+
+        /// `api-session/status` 的对象参数兼容层。
+        ///
+        /// 位置参数是已验证的签名；对象形态是防御——对面一改形状，
+        /// 硬取位置就会**静默失效**（通知全灭且无报错）。
+        #[test]
+        fn status_args_accept_both_array_and_object_forms() {
+            // 位置参数（已知签名）
+            assert_eq!(
+                parse_status_args(&[json!("s-1"), json!(true)]),
+                Some(("s-1".into(), true))
+            );
+            // 对象形态
+            assert_eq!(
+                parse_status_args(&[json!({"sessionId": "s-2", "running": false})]),
+                Some(("s-2".into(), false))
+            );
+            // 两种都不对：None（调用方按 Nothing 处理）
+            assert_eq!(parse_status_args(&[json!(42)]), None);
+            assert_eq!(parse_status_args(&[json!({"sessionId": "s"})]), None);
+        }
+
+        /// `api-session/error` 的宽容解析。
+        #[test]
+        fn error_args_are_parsed_tolerantly() {
+            // (sessionId, "错误文本")
+            let (id, summary) =
+                parse_error_args(&[json!("s-1"), json!("rate limited")]).unwrap();
+            assert_eq!(id, "s-1");
+            assert_eq!(summary, "rate limited");
+
+            // (sessionId, {message})
+            let (id, summary) = parse_error_args(&[
+                json!("s-2"),
+                json!({"message": "上游超时", "code": 504}),
+            ])
+            .unwrap();
+            assert_eq!(id, "s-2");
+            assert_eq!(summary, "上游超时");
+
+            // ({sessionId, error})
+            let (id, summary) = parse_error_args(&[json!({
+                "sessionId": "s-3",
+                "error": {"message": "boom"}
+            })])
+            .unwrap();
+            assert_eq!(id, "s-3");
+            assert_eq!(summary, "boom");
+
+            // 只有 sessionId 也应该给出占位详情而不是解析失败
+            let (_, summary) = parse_error_args(&[json!("s-4")]).unwrap();
+            assert!(!summary.is_empty());
+
+            // emit 主链路也能走通
+            let state: Shared = Mutex::new(Listener::default());
+            assert_eq!(
+                handle_emit(
+                    &state,
+                    "api-session/error",
+                    &[json!("s-9"), json!("OOM")]
+                ),
+                EmitOutcome::Errored {
+                    session_id: "s-9".into(),
+                    summary: "OOM".into()
+                }
+            );
+        }
+
+        /// waterfall 载荷的尽力提取：拿得到就用，拿不到必须为空串。
+        #[test]
+        fn waterfall_summary_is_best_effort() {
+            assert_eq!(
+                waterfall_summary(&json!({"event": "approval/request", "args": [{"title": "运行 rm -rf 前需要确认"}]})),
+                "运行 rm -rf 前需要确认"
+            );
+            assert_eq!(
+                waterfall_summary(&json!({"event": "user-questions/request", "question": "用哪个方案？"})),
+                "用哪个方案？"
+            );
+            // 形状对不上：空串（调用方退化为事件种类名）
+            assert_eq!(waterfall_summary(&json!({"eventId": "x"})), "");
         }
 
         /// 弃权回应的线格式：method 指向 `$events/result`，outcome 只能是 next。
@@ -970,6 +1366,11 @@ pub fn toast(_app: &AppHandle, _title: &str, _body: &str, _with_open_action: boo
 
 #[cfg(not(windows))]
 pub fn run(_app: AppHandle) {}
+
+#[cfg(not(windows))]
+pub fn unknown_events_for_diagnostics() -> Vec<String> {
+    Vec::new()
+}
 
 /// 通知功能对外的统一入口：起一个后台线程跑事件流监听。
 ///
