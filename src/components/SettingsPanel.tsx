@@ -8,17 +8,31 @@ import type {
   ProxyMode,
 } from "../types";
 import { PROXY_MODE_OPTIONS } from "../types";
+import {
+  IconDatabase,
+  IconFileText,
+  IconFolderOpen,
+  IconGlobe,
+  IconInfo,
+  IconPower,
+  IconSliders,
+} from "../Icons";
 
 /** 设置面板的四个分组 + 关于页 */
 type SettingsPage = "startup" | "behavior" | "network" | "data" | "about";
 
-const NAV_ITEMS: { key: SettingsPage; label: string; icon: string }[] = [
-  { key: "startup", label: "启动", icon: "⚙" },
-  { key: "behavior", label: "行为", icon: "☷" },
-  { key: "network", label: "网络", icon: "⇄" },
-  { key: "data", label: "数据", icon: "🗄" },
-  { key: "about", label: "关于", icon: "ℹ" },
+const NAV_ITEMS: { key: SettingsPage; label: string; icon: JSX.Element }[] = [
+  { key: "startup", label: "启动", icon: <IconPower /> },
+  { key: "behavior", label: "行为", icon: <IconSliders /> },
+  { key: "network", label: "网络", icon: <IconGlobe /> },
+  { key: "data", label: "数据", icon: <IconDatabase /> },
+  { key: "about", label: "关于", icon: <IconInfo /> },
 ];
+
+/** 页内二级标题（同一页里再按主题分区） */
+function SecTitle({ children }: { children: string }) {
+  return <h4 className="sec-title">{children}</h4>;
+}
 
 /**
  * 设置面板 —— 左导航 + 右内容 的分页布局。
@@ -29,16 +43,13 @@ const NAV_ITEMS: { key: SettingsPage; label: string; icon: string }[] = [
  * 以后加分组也不怕页面无限变长。这是桌面应用（VS Code / Telegram 等）
  * 通行的设置形态。
  *
- * # 修参考项目的坑而存在的四件事
+ * # 联动与即时生效
  *
- * 1. 「重新探测 --no-open 支持情况」按钮（缓存键带版本自动失效 + 手动入口）。
- * 2. 端口变更后自动重启后端。
- * 3. 通知按事件分开关（完成/出错/等审批默认开，开始默认关）。
- * 4. 「GitHub 加速镜像」开关（默认开，但开关必须存在）。
- *
- * # 草稿保护
- *
- * 改了未保存点「关闭」是两步确认；外部快照刷新不覆盖未保存的本地修改。
+ * - 「任务完成通知」是通知子系统的总闸：关闭后事件流监听整体退出，
+ *   其余三个通知项随之禁用（它们依赖同一条事件流）。
+ *   开关保存后**立即生效**（后端起/停监听线程），不需要重启壳。
+ * - 自定义代理有「测试连通」：用与真实检查相同的端点试连，
+ *   成功给耗时与版本，失败给具体原因——比保存后碰运气强。
  */
 export default function SettingsPanel({
   settings,
@@ -54,9 +65,7 @@ export default function SettingsPanel({
   settings: Settings;
   update: UpdateStatus | null;
   shellUpdate: ShellUpdateStatus | null;
-  /** 壳版本（关于页展示） */
   version: string;
-  /** 数据目录（关于页展示） */
   dataDir: string;
   onCheckUpdate: () => void;
   onCheckShellUpdate: () => void;
@@ -67,8 +76,14 @@ export default function SettingsPanel({
   const [draft, setDraft] = useState<Settings>(settings);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [msgTone, setMsgTone] = useState<"info" | "ok" | "err">("info");
   /** 改了未保存就点关闭 → 两步确认（草稿静默丢弃是最气人的丢失方式） */
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  /** 恢复默认同样破坏性，两步确认 */
+  const [confirmReset, setConfirmReset] = useState(false);
+  /** 代理连通测试 */
+  const [proxyTest, setProxyTest] = useState<string | null>(null);
+  const [proxyTesting, setProxyTesting] = useState(false);
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(settings);
   useEffect(() => {
@@ -76,12 +91,16 @@ export default function SettingsPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings]);
 
-  // 切页时不丢草稿：切走再切回来，draft 还在（本地 state 保存）
+  function say(text: string, tone: "info" | "ok" | "err" = "info") {
+    setMsg(text);
+    setMsgTone(tone);
+  }
+
+  // 切页时不丢草稿：有未保存修改时先确认
   function switchPage(next: SettingsPage) {
     if (next === page) return;
     if (dirty && !confirmDiscard) {
-      // 有未保存修改时切页同样先确认，而不是默默作废
-      setMsg("有未保存的修改——先「保存」，或点「放弃修改」后再切换");
+      say("有未保存的修改——先「保存」，或点「放弃修改」后再切换");
       return;
     }
     setMsg(null);
@@ -94,11 +113,11 @@ export default function SettingsPanel({
     setMsg(null);
     try {
       await invoke("update_settings", { next: draft });
-      setMsg("已保存");
+      say("已保存", "ok");
       setConfirmDiscard(false);
       onSaved();
     } catch (e) {
-      setMsg(String(e));
+      say(String(e), "err");
     } finally {
       setBusy(false);
     }
@@ -109,32 +128,55 @@ export default function SettingsPanel({
     setMsg(null);
     try {
       const ok = await invoke<boolean>("recheck_no_open");
-      setMsg(
+      say(
         ok
           ? "当前 DSH 支持 --no-open，启动时可抑制浏览器弹窗"
           : "当前 DSH 不支持 --no-open，启动时无法抑制浏览器弹窗",
+        ok ? "ok" : "info",
       );
       onSaved();
     } catch (e) {
-      setMsg(String(e));
+      say(String(e), "err");
     } finally {
       setBusy(false);
     }
   }
 
   async function restoreDefaults() {
+    if (!confirmReset) {
+      setConfirmReset(true);
+      return;
+    }
     setBusy(true);
     setMsg(null);
     try {
       const next = await invoke<Settings>("restore_default_settings");
       setDraft(next);
-      setMsg("已恢复默认设置");
-      setConfirmDiscard(false);
+      say("已恢复默认设置", "ok");
+      setConfirmReset(false);
       onSaved();
     } catch (e) {
-      setMsg(String(e));
+      say(String(e), "err");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function testProxy() {
+    const raw = draft.proxyUrl ?? "";
+    if (!raw.trim()) {
+      say("先填一个代理地址再测试", "err");
+      return;
+    }
+    setProxyTesting(true);
+    setProxyTest(null);
+    try {
+      const result = await invoke<string>("test_proxy", { proxy: raw });
+      setProxyTest(result);
+    } catch (e) {
+      setProxyTest(`✕ ${String(e)}`);
+    } finally {
+      setProxyTesting(false);
     }
   }
 
@@ -154,6 +196,8 @@ export default function SettingsPanel({
   const cacheEntries = Object.keys(draft.noOpenSupport);
   const proxyHint =
     PROXY_MODE_OPTIONS.find((o) => o.value === draft.proxyMode)?.hint ?? "";
+  // 总闸关闭时其余通知项全部禁用（它们依赖同一条事件流）
+  const notifyExtraDisabled = !draft.notifyOnFinish;
 
   return (
     <div className="drawer" role="dialog" aria-modal="true" aria-label="设置">
@@ -195,8 +239,20 @@ export default function SettingsPanel({
           ))}
         </nav>
 
-        <div className="settings-content">
-          {msg && <div className="note">{msg}</div>}
+        <div className="settings-content" key={page}>
+          {msg && (
+            <div className={`note tone-${msgTone}`}>
+              {msg}
+              {confirmReset && (
+                <span style={{ display: "inline-flex", gap: 8, marginLeft: 10 }}>
+                  <button className="primary danger" onClick={() => void restoreDefaults()}>
+                    确认恢复默认
+                  </button>
+                  <button onClick={() => setConfirmReset(false)}>取消</button>
+                </span>
+              )}
+            </div>
+          )}
 
           {page === "startup" && (
             <>
@@ -237,6 +293,7 @@ export default function SettingsPanel({
                 </p>
               </div>
 
+              <SecTitle>浏览器与兜底</SecTitle>
               <div className="check">
                 <Switch
                   id="noOpen"
@@ -280,6 +337,7 @@ export default function SettingsPanel({
               <h3 className="page-title">行为</h3>
               <p className="page-desc">即时生效，不需要重启后端。</p>
 
+              <SecTitle>窗口</SecTitle>
               <div className="check">
                 <Switch
                   id="closeToTray"
@@ -296,6 +354,7 @@ export default function SettingsPanel({
                 </label>
               </div>
 
+              <SecTitle>通知</SecTitle>
               <div className="check">
                 <Switch
                   id="notifyOnFinish"
@@ -307,16 +366,17 @@ export default function SettingsPanel({
                   <p className="desc">
                     DSH 会话跑完、而窗口不在前台时弹 Windows 通知，点通知本体即可回到这里。
                     窗口在前台时不打扰——你正看着结果，再弹一次是噪音。
-                    关闭后本程序也不再订阅会话事件流。
+                    关闭后本程序也不再订阅会话事件流（保存后立即生效）。
                   </p>
                 </label>
               </div>
 
-              <div className="check">
+              <div className={notifyExtraDisabled ? "check disabled" : "check"}>
                 <Switch
                   id="notifyOnStart"
                   checked={draft.notifyOnStart}
                   onChange={(v) => set("notifyOnStart", v)}
+                  disabled={notifyExtraDisabled}
                 />
                 <label htmlFor="notifyOnStart">
                   任务开始运行时也通知
@@ -327,11 +387,12 @@ export default function SettingsPanel({
                 </label>
               </div>
 
-              <div className="check">
+              <div className={notifyExtraDisabled ? "check disabled" : "check"}>
                 <Switch
                   id="notifyOnError"
                   checked={draft.notifyOnError}
                   onChange={(v) => set("notifyOnError", v)}
+                  disabled={notifyExtraDisabled}
                 />
                 <label htmlFor="notifyOnError">
                   任务出错时发送通知
@@ -339,11 +400,12 @@ export default function SettingsPanel({
                 </label>
               </div>
 
-              <div className="check">
+              <div className={notifyExtraDisabled ? "check disabled" : "check"}>
                 <Switch
                   id="notifyOnApproval"
                   checked={draft.notifyOnApproval}
                   onChange={(v) => set("notifyOnApproval", v)}
+                  disabled={notifyExtraDisabled}
                 />
                 <label htmlFor="notifyOnApproval">
                   等待审批 / 提问时发送通知
@@ -354,6 +416,13 @@ export default function SettingsPanel({
                 </label>
               </div>
 
+              {notifyExtraDisabled && (
+                <div className="note tone-info">
+                  总闸已关：上面三项通知依赖同一条事件流，重新打开「任务完成通知」后可再单独调整。
+                </div>
+              )}
+
+              <SecTitle>页面增强</SecTitle>
               <div className="check">
                 <Switch
                   id="ghMirror"
@@ -371,6 +440,22 @@ export default function SettingsPanel({
                   </p>
                 </label>
               </div>
+
+              <SecTitle>快捷键</SecTitle>
+              <div className="kbd-row">
+                <span>
+                  <kbd>Esc</kbd> 关闭弹层
+                </span>
+                <span>
+                  <kbd>F5</kbd> 刷新页面
+                </span>
+                <span>
+                  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> 诊断
+                </span>
+                <span>
+                  <kbd>Ctrl</kbd>+<kbd>,</kbd> 设置
+                </span>
+              </div>
             </>
           )}
 
@@ -381,8 +466,8 @@ export default function SettingsPanel({
                 仅影响壳自己访问外网；与本地 DSH 后端的通信始终直连本机回环，不走代理。
               </p>
 
+              <SecTitle>版本检查代理</SecTitle>
               <div className="field">
-                <label>版本检查代理</label>
                 <div className="seg" role="group" aria-label="代理方式">
                   {PROXY_MODE_OPTIONS.map((o) => (
                     <button
@@ -402,14 +487,32 @@ export default function SettingsPanel({
                       type="text"
                       placeholder="http://127.0.0.1:7890"
                       value={draft.proxyUrl ?? ""}
-                      onChange={(e) =>
+                      onChange={(e) => {
                         set(
                           "proxyUrl",
                           e.target.value.trim() === "" ? null : e.target.value,
-                        )
-                      }
+                        );
+                        setProxyTest(null);
+                      }}
                       style={{ marginTop: 6 }}
                     />
+                    <div className="actions" style={{ marginTop: 8 }}>
+                      <button
+                        onClick={() => void testProxy()}
+                        disabled={proxyTesting}
+                      >
+                        {proxyTesting ? "测试中…" : "测试连通"}
+                      </button>
+                    </div>
+                    {proxyTest && (
+                      <p
+                        className={`proxy-test ${
+                          proxyTest.startsWith("✕") ? "err" : "ok"
+                        }`}
+                      >
+                        {proxyTest}
+                      </p>
+                    )}
                     <p className="desc">
                       支持 http/https 代理，填<b>混合端口</b>或 <b>Http 端口</b>
                       （如 Clash 混合 7890）。纯 Socks 端口不支持；
@@ -419,8 +522,8 @@ export default function SettingsPanel({
                 )}
               </div>
 
+              <SecTitle>DSH 更新</SecTitle>
               <div className="field">
-                <label>DSH 更新</label>
                 <div className="seg" role="group" aria-label="更新频道">
                   {(
                     [
@@ -467,13 +570,40 @@ export default function SettingsPanel({
               <p className="page-desc">找日志、改配置文件、恢复出厂，都在这里。</p>
 
               <div className="actions" style={{ marginTop: 0 }}>
-                <button onClick={() => void invoke("reveal_data_dir")}>
+                <button
+                  className="labeled"
+                  onClick={() => void invoke("reveal_data_dir")}
+                >
+                  <IconFolderOpen />
                   打开数据目录
                 </button>
-                <button onClick={() => void restoreDefaults()} disabled={busy}>
-                  {busy ? "处理中…" : "恢复默认设置"}
+                <button
+                  className="labeled"
+                  onClick={() => void invoke("open_log_file")}
+                  title="用系统默认编辑器打开运行日志"
+                >
+                  <IconFileText />
+                  打开日志文件
                 </button>
               </div>
+
+              {confirmReset ? (
+                <div className="note tone-err">
+                  确认恢复默认设置？端口、路径、全部通知开关都会回到出厂值（立即生效）。
+                  <span style={{ display: "inline-flex", gap: 8, marginLeft: 10 }}>
+                    <button className="primary danger" onClick={() => void restoreDefaults()}>
+                      确认恢复
+                    </button>
+                    <button onClick={() => setConfirmReset(false)}>取消</button>
+                  </span>
+                </div>
+              ) : (
+                <div className="actions">
+                  <button onClick={() => setConfirmReset(true)} disabled={busy}>
+                    恢复默认设置
+                  </button>
+                </div>
+              )}
 
               <p className="desc" style={{ margin: "12px 2px" }}>
                 配置保存在程序目录下的 <code>dsh-shell-data/settings.json</code>，
@@ -492,8 +622,11 @@ export default function SettingsPanel({
               <div className="about-card">
                 <div className="about-logo">D</div>
                 <div className="about-name">DSH Shell</div>
-                <div className="about-ver">v{version} · Windows x64 · MIT</div>
-                <p className="desc" style={{ margin: "0 0 8px" }}>
+                <div className="about-ver">
+                  <span className="ver-pill">v{version}</span>
+                  Windows x64 · MIT
+                </div>
+                <p className="desc" style={{ margin: "0 0 12px" }}>
                   把 <code>dsh web</code> 装进原生窗口的轻量桌面壳：
                   一键启动、崩溃自愈、常驻托盘、任务事件通知。
                 </p>
@@ -530,10 +663,12 @@ function Switch({
   id,
   checked,
   onChange,
+  disabled = false,
 }: {
   id: string;
   checked: boolean;
   onChange: (v: boolean) => void;
+  disabled?: boolean;
 }) {
   return (
     <span className="switch">
@@ -541,6 +676,7 @@ function Switch({
         id={id}
         type="checkbox"
         checked={checked}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.checked)}
       />
       <span className="track" aria-hidden="true" />

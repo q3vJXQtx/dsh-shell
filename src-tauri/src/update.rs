@@ -42,7 +42,9 @@ const DSH_PACKAGE: &str = "@deepseek-ai/dsh";
 /// 此前查的是 `/latest` 版本文档端点，只能拿到正式版。dist-tags 一次给出
 /// `latest` 与 `rc` 两个指针，正好支撑"跟踪 rc 预览版"的频道设置
 /// （DSH 正在发 `0.1.5-rc.1` 这类版本，比较器已支持预发布排序）。
-const DIST_TAGS_URL: &str = "https://registry.npmjs.org/@deepseek-ai%2Fdsh/dist-tags";
+/// 「测试连通」按钮也用同一个端点，保证测试与真实检查路径一致。
+pub(crate) const DIST_TAGS_URL: &str =
+    "https://registry.npmjs.org/@deepseek-ai%2Fdsh/dist-tags";
 
 /// npmmirror 镜像的同款端点。
 ///
@@ -527,8 +529,8 @@ fn port_is_open(port: &str) -> bool {
     }
 }
 
-/// `fetch_latest` 的别名（保持调用点语义清晰）
-fn fetch_latest(proxy: Option<&str>) -> Result<serde_json::Value, String> {
+/// `fetch_latest` 的别名（保持调用点语义清晰）；「测试连通」复用同一入口
+pub(crate) fn fetch_latest(proxy: Option<&str>) -> Result<serde_json::Value, String> {
     fetch_from(DIST_TAGS_URL, proxy)
 }
 

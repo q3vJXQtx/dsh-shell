@@ -124,3 +124,90 @@ export function IconCopy() {
     </svg>
   );
 }
+
+/* ---------- 设置导航图标（统一 16 viewBox 线性风格） ---------- */
+
+/** 启动：电源符号 */
+export function IconPower() {
+  return (
+    <svg {...base}>
+      <path d="M8 2v5" />
+      <path d="M4.6 4.2a5 5 0 1 0 6.8 0" />
+    </svg>
+  );
+}
+
+/** 行为：调节滑杆 */
+export function IconSliders() {
+  return (
+    <svg {...base}>
+      <path d="M2 4.5h12M2 8h12M2 11.5h12" />
+      <circle cx="5.5" cy="4.5" r="1.6" fill="var(--bg-subtle, #fff)" />
+      <circle cx="10.5" cy="8" r="1.6" fill="var(--bg-subtle, #fff)" />
+      <circle cx="6.5" cy="11.5" r="1.6" fill="var(--bg-subtle, #fff)" />
+    </svg>
+  );
+}
+
+/** 网络：地球 */
+export function IconGlobe() {
+  return (
+    <svg {...base}>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M2 8h12M8 2c1.8 1.7 2.7 3.7 2.7 6S9.8 12.3 8 14c-1.8-1.7-2.7-3.7-2.7-6S6.2 3.7 8 2Z" />
+    </svg>
+  );
+}
+
+/** 数据：数据库圆柱 */
+export function IconDatabase() {
+  return (
+    <svg {...base}>
+      <ellipse cx="8" cy="3.8" rx="5.5" ry="2.1" />
+      <path d="M2.5 3.8v8.4c0 1.16 2.46 2.1 5.5 2.1s5.5-.94 5.5-2.1V3.8" />
+      <path d="M2.5 8c0 1.16 2.46 2.1 5.5 2.1s5.5-.94 5.5-2.1" />
+    </svg>
+  );
+}
+
+/** 关于：圆 + i */
+export function IconInfo() {
+  return (
+    <svg {...base}>
+      <circle cx="8" cy="8" r="6" />
+      <path d="M8 7.2v3.6" />
+      <circle cx="8" cy="5" r="0.9" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+/** 打开文件/文件夹 */
+export function IconFolderOpen() {
+  return (
+    <svg {...base}>
+      <path d="M1.8 12.5V3.4c0-.5.4-.9.9-.9h3.6l1.5 1.8h5.4c.5 0 .9.4.9.9v1.3" />
+      <path d="M1.8 12.5l1.9-4.6c.15-.36.5-.6.9-.6h9c.66 0 1.13.63.95 1.26l-1.06 3.94H1.8Z" />
+    </svg>
+  );
+}
+
+/** 日志文档 */
+export function IconFileText() {
+  return (
+    <svg {...base}>
+      <path d="M9.5 1.8H4.3c-.5 0-.9.4-.9.9v10.6c0 .5.4.9.9.9h7.4c.5 0 .9-.4.9-.9V4.9l-3.1-3.1Z" />
+      <path d="M9.3 1.9v3.2h3.2M5.7 8.2h4.6M5.7 10.6h4.6" />
+    </svg>
+  );
+}
+
+/** 网络连通性测试：信号点 */
+export function IconSignal() {
+  return (
+    <svg {...base}>
+      <path d="M2 10.5a8.5 8.5 0 0 1 12 0" opacity="0.9" />
+      <path d="M4.5 12.7a5 5 0 0 1 7 0" />
+      <circle cx="8" cy="14" r="1.1" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}

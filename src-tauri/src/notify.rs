@@ -81,6 +81,14 @@ mod imp {
     /// 重连退避上限（毫秒）。指数为 500·2^n，n 封顶 4，因此实际峰值就是 8 秒。
     const BACKOFF_CAP_MS: u64 = 8_000;
 
+    /// 事件流监听线程的生命周期状态。
+    ///
+    /// 0 = 未启动；1 = 运行中；2 = 收到停止请求。
+    /// 「任务完成通知」开关此前只在**进程启动时**读一次——用户中途在
+    /// 设置里开/关通知，要等下次重启壳才生效。现在统一走
+    /// [`apply_runtime_toggle`]：保存配置即起/停线程。
+    static LISTENER_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
     /// HTTP（token 交换、RPC、弃权回应）的超时。
     const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -203,6 +211,37 @@ mod imp {
         }
     }
 
+    /// 按设置即时启停事件流监听（设置保存后调用，不必重启壳）。
+    ///
+    /// 开启：仅当线程尚未在跑时起一个（幂等，防止重复订阅）；
+    /// 关闭：置停止标志，线程在下一次循环检查时自行退出——
+    /// 不强杀线程（它可能正拿着 WebSocket 读），等它优雅收尾最安全，
+    /// 循环最长 `READ_IDLE_TIMEOUT`（15 秒）内就会注意到标志。
+    pub fn apply_runtime_toggle(app: AppHandle, enabled: bool) {
+        use std::sync::atomic::Ordering;
+
+        if enabled {
+            match LISTENER_STATE.compare_exchange(
+                0,
+                1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    logging::info("通知已开启，启动事件流监听", "");
+                    ensure_toast_aumid();
+                    std::thread::spawn(move || run(app));
+                }
+                // 1 = 已在跑，2 = 正在停（线程退出时会归零，随后可再开）
+                Err(1) => logging::info("通知已开启，事件流监听本就在运行", ""),
+                Err(_) => logging::info("通知已开启，正在等待旧监听线程退出", ""),
+            }
+        } else {
+            logging::info("通知已关闭，事件流监听将停止", "");
+            LISTENER_STATE.store(2, Ordering::Release);
+        }
+    }
+
     /// 弹一条通知。
     ///
     /// `with_open_action` 为真时附带「打开窗口」按钮，点击即把窗口唤到前台
@@ -243,11 +282,20 @@ mod imp {
     /// 用户手动停掉 DSH —— 这些都会让连接断开，但都不该让通知功能永久失效，
     /// 所以这里选择"一直重试"而不是"失败一次就退出"。
     pub fn run(app: AppHandle) {
+        use std::sync::atomic::Ordering;
+
         let state: Shared = Mutex::new(Listener::default());
         let mut attempt: u32 = 0;
         let mut logged_no_token = false;
 
         loop {
+            // 停止请求（设置里关掉了通知开关）：线程自杀并归零，
+            // 让下一次开启能重新起线程
+            if LISTENER_STATE.load(Ordering::Acquire) == 2 {
+                LISTENER_STATE.store(0, Ordering::Release);
+                logging::info("事件流监听已按设置停止", "重新开启通知会自动恢复");
+                return;
+            }
             // 端口与 token 每轮都现取：换端口、后端重启换代后自动跟上
             let (port, token) = app
                 .try_state::<Shell>()
@@ -1372,18 +1420,19 @@ pub fn unknown_events_for_diagnostics() -> Vec<String> {
     Vec::new()
 }
 
-/// 通知功能对外的统一入口：起一个后台线程跑事件流监听。
+#[cfg(not(windows))]
+pub fn apply_runtime_toggle(_app: AppHandle, _enabled: bool) {}
+
+/// 通知功能对外的统一入口：按开关状态起停事件流监听线程。
 ///
-/// 抽成函数是为了让调用点（`lib.rs` 的 `setup`）保持一行，
-/// 也方便在这里决定"要不要起线程"。
-pub fn spawn(app: AppHandle) {
+/// 启动路径与设置保存路径共用这一个入口——此前 setup 里 if/else 各写一份，
+/// 加了运行时开关后两处行为必须一致，收口。
+pub fn spawn(app: AppHandle, enabled: bool) {
     #[cfg(windows)]
-    {
-        ensure_toast_aumid();
-        std::thread::spawn(move || run(app));
-    }
+    apply_runtime_toggle(app, enabled);
     #[cfg(not(windows))]
     {
         let _ = app;
+        let _ = enabled;
     }
 }

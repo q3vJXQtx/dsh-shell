@@ -465,6 +465,13 @@ fn apply_settings(app: &AppHandle, mut next: Settings) -> Result<(), String> {
         logging::info("配置变更需要重启后端，已自动重启", reasons.join("；"));
         shell::start_backend(app, true);
     }
+
+    // 通知开关**即时生效**（起/停事件流监听线程），不需要重启壳。
+    // 此前只在进程启动时读一次，中途开/关要等重启才生效——用户保存后
+    // 满心以为生效了，实际静默无效，属于"点了没反应"一类最糟的体验。
+    if old.notify_on_finish != next.notify_on_finish {
+        notify::apply_runtime_toggle(app.clone(), next.notify_on_finish);
+    }
     Ok(())
 }
 
@@ -773,6 +780,44 @@ fn open_shell_releases() -> Result<(), String> {
         .map_err(|e| format!("打开失败：{e}"))
 }
 
+/// 测试自定义代理的连通性（设置面板「测试连通」按钮）。
+///
+/// 用与真实检查完全相同的端点（registry dist-tags）和超时参数，
+/// 成功时给出耗时与取到的 latest 版本——比"网络错误"这种笼统失败
+/// 有用得多：端口不通、代理拒绝、registry 不可达是三种不同的病。
+#[tauri::command]
+async fn test_proxy(proxy: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let url = settings::normalize_proxy_string(&proxy);
+        if url.is_empty() {
+            return Err("代理地址为空".into());
+        }
+        let started = std::time::Instant::now();
+        let latest = update::fetch_latest(Some(&url)).map_err(|e| {
+            format!("经 {url} 访问 registry 失败：{e}\n请确认端口正确（混合/Http 端口），且代理进程在运行")
+        })?;
+        let ms = started.elapsed().as_millis();
+        Ok(format!(
+            "连通 ✓（{ms} ms）· registry latest = {latest}"
+        ))
+    })
+    .await
+    .map_err(|e| format!("测试任务失败：{e}"))?
+}
+
+/// 在系统默认编辑器里打开运行日志文件（数据页按钮）。
+#[tauri::command]
+fn open_log_file() -> Result<String, String> {
+    let path = logging::log_file().ok_or("日志尚未初始化")?;
+    if !path.exists() {
+        // 首次运行可能还没写过日志：建一个空文件，保证"打开"有东西可看
+        std::fs::write(&path, "").map_err(|e| format!("日志文件不存在且创建失败：{e}"))?;
+    }
+    tauri_plugin_opener::open_path(&path, None::<&str>)
+        .map_err(|e| format!("打开失败：{e}"))?;
+    Ok(path.display().to_string())
+}
+
 // ---------------------------------------------------------------------------
 // 应用装配
 // ---------------------------------------------------------------------------
@@ -940,6 +985,8 @@ pub fn run() {
             check_dsh_update,
             check_shell_update,
             open_shell_releases,
+            test_proxy,
+            open_log_file,
         ])
         .setup(|app| {
             // ---- 托管状态 -------------------------------------------------
@@ -1038,17 +1085,9 @@ pub fn run() {
             // ---- 启动后端 -------------------------------------------------
             shell::start_backend(app.handle(), false);
 
-            // ---- 会话完成通知 ---------------------------------------------
-            // 用户关掉了就既不起线程、也不连 WebSocket（见 `notify` 模块文档）。
-            if app
-                .state::<Shell>()
-                .settings()
-                .notify_on_finish
-            {
-                notify::spawn(app.handle().clone());
-            } else {
-                logging::info("任务完成通知已关闭", "可在设置中重新开启");
-            }
+            // ---- 会话事件通知 ---------------------------------------------
+            // 统一入口按开关起停监听；用户关掉了就既不起线程、也不连 WebSocket。
+            notify::spawn(app.handle().clone(), app.state::<Shell>().settings().notify_on_finish);
 
             // ---- 更新检查 -------------------------------------------------
             // 延迟若干秒后自查一次；失败只记日志，绝不打扰用户

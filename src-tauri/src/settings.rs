@@ -233,12 +233,23 @@ impl Settings {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !url.contains("://") {
-                self.proxy_url = Some(format!("http://{url}"));
-            } else {
-                self.proxy_url = Some(url.to_string());
-            }
+            self.proxy_url = Some(normalize_proxy_string(url));
         }
+    }
+}
+
+/// [`Settings::normalize_proxy_url`] 的字符串版：设置面板「测试连通」
+/// 在**保存前**就要用草稿值发请求，走这一份共享的规范化逻辑，
+/// 避免两处规则漂移（保存补了 scheme、测试没补，结果自然对不上）。
+pub fn normalize_proxy_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
     }
 }
 
