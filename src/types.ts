@@ -47,6 +47,9 @@ export interface LogEntry {
 /** 版本检查等外网请求的代理方式（对应 Rust 的 ProxyMode） */
 export type ProxyMode = "direct" | "auto" | "custom";
 
+/** DSH 版本检查跟踪的发布频道（对应 Rust 的 UpdateChannel） */
+export type UpdateChannel = "latest" | "rc";
+
 /** 用户配置 */
 export interface Settings {
   port: number;
@@ -54,10 +57,17 @@ export interface Settings {
   allowNpx: boolean;
   noOpen: boolean;
   noOpenSupport: Record<string, boolean>;
-  diagnosticsExpanded: boolean;
   closeToTray: boolean;
   /** 会话跑完时是否发 Windows 通知 */
   notifyOnFinish: boolean;
+  /** 会话开始跑时是否发通知（默认关） */
+  notifyOnStart: boolean;
+  /** 会话出错时是否发通知 */
+  notifyOnError: boolean;
+  /** 会话等待审批/提问时是否发通知 */
+  notifyOnApproval: boolean;
+  /** DSH 版本检查跟踪的发布频道 */
+  updateChannel: UpdateChannel;
   /** 是否把 DSH 页面发往 GitHub 的请求改走加速镜像 */
   ghMirror: boolean;
   /** 版本检查等外网请求的代理方式 */
@@ -84,6 +94,13 @@ export type UpdateStatus =
   | { status: "upToDate"; current: string }
   | { status: "available"; current: string; latest: string; command: string }
   | { status: "skipped"; reason: string }
+  | { status: "failed"; message: string };
+
+/** 壳自身版本检查结果（对应 Rust 的 `ShellUpdateStatus`） */
+export type ShellUpdateStatus =
+  | { status: "checking" }
+  | { status: "upToDate"; current: string }
+  | { status: "available"; current: string; latest: string; url: string }
   | { status: "failed"; message: string };
 
 /** 全量快照 */

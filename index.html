@@ -4,8 +4,30 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>DSH</title>
+    <style>
+      /* JS/CSS 加载完成前的观感：跟随系统深浅色预设背景，
+         避免暗色模式下先白闪一下再变暗 */
+      html {
+        background: #ffffff;
+      }
+      @media (prefers-color-scheme: dark) {
+        html {
+          background: #16181d;
+        }
+      }
+      /* 启动占位：React 挂载成功后由 main.tsx 移除 */
+      #boot {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        color: #8b95a1;
+        font: 13px/1.6 system-ui, sans-serif;
+      }
+    </style>
   </head>
   <body>
+    <div id="boot">正在启动 DSH Shell…</div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { PHASE_HINT, PHASE_LABEL, PHASE_ORDER, type StartPhase } from "../types";
 
 /**
@@ -7,7 +8,7 @@ import { PHASE_HINT, PHASE_LABEL, PHASE_ORDER, type StartPhase } from "../types"
  * 而 `dsh web --help` 探测单次可达 9 秒、npx 首次安装可达数分钟，
  * 期间用户完全不知道卡在哪、还要等多久。
  *
- * 这里把 5 个阶段全部列出并标注进度，让等待变成"可追踪的"。
+ * 这里把 5 个阶段全部列出并标注进度 + 实时耗时，让等待变成"可追踪的"。
  */
 export default function PhasePanel({
   phase,
@@ -41,12 +42,29 @@ export default function PhasePanel({
         })}
       </ul>
 
+      <p style={{ margin: "0 0 16px" }}>
+        <span className="phase-timer">
+          <span className="spin" aria-hidden="true" />
+          已等待 <ElapsedSeconds /> 秒
+        </span>
+      </p>
+
       <p className="lead">
-        首次启动、或需要临时下载依赖时可能较慢。此过程无需人工干预，
-        若长时间没有进展，可随时点右上角「诊断」查看详情。
+        首次启动、或需要临时下载依赖时可能较慢。此过程无需人工干预；
+        若长时间没有进展，可点右上角「诊断」查看后端实时输出。
       </p>
     </div>
   );
+}
+
+/** 挂载起每秒自增的秒数（本轮启动的总耗时） */
+function ElapsedSeconds() {
+  const [secs, setSecs] = useState(0);
+  useEffect(() => {
+    const t = window.setInterval(() => setSecs((s) => s + 1), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  return <>{secs}</>;
 }
 
 /**

@@ -6,7 +6,13 @@ import DiagnosticsPanel from "./components/DiagnosticsPanel";
 import FailurePanel from "./components/FailurePanel";
 import PhasePanel, { HealingPanel } from "./components/PhasePanel";
 import SettingsPanel from "./components/SettingsPanel";
-import type { BackendState, Bounds, Snapshot, UpdateStatus } from "./types";
+import type {
+  BackendState,
+  Bounds,
+  ShellUpdateStatus,
+  Snapshot,
+  UpdateStatus,
+} from "./types";
 
 /**
  * 应用外壳。
@@ -33,14 +39,22 @@ export default function App() {
    * 做成同步命令会把调用方挂住好几秒。
    */
   const [update, setUpdate] = useState<UpdateStatus | null>(null);
+  /** 壳自身的版本检查结果（设置面板手动触发） */
+  const [shellUpdate, setShellUpdate] = useState<ShellUpdateStatus | null>(null);
   /** 「复制升级命令」的短暂回执 */
   const [copied, setCopied] = useState(false);
+  /** 「复制访问地址」的短暂回执 */
+  const [urlCopied, setUrlCopied] = useState(false);
 
   const hostRef = useRef<HTMLDivElement>(null);
   /** 已经加载到聊天视图里的 URL，避免重复导航 */
   const loadedUrl = useRef<string | null>(null);
 
-  // ---- 快照刷新 ----------------------------------------------------------
+  // ---- 快照刷新（轮询降频） ----------------------------------------------
+  //
+  // 全量快照 = 克隆 + 序列化 + IPC。本程序的定位是"常驻托盘跑几天"，
+  // 窗口藏起来时用同一频率跑就是纯浪费——把节奏放缓到 5 秒，
+  // 可见时仍是 1 秒（兜底语义不变）。
   const refresh = useCallback(async () => {
     try {
       setSnap(await invoke<Snapshot>("get_snapshot"));
@@ -50,17 +64,38 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 1000);
-
+    let timer: number | undefined;
     let unlisten: (() => void) | undefined;
+    let unlistenPanel: (() => void) | undefined;
+    let unlistenUpdate: (() => void) | undefined;
+    let unlistenShellUpdate: (() => void) | undefined;
+
+    const schedule = () => {
+      // document.hidden 覆盖"窗口藏进托盘 / 最小化"两种形态
+      const delay = document.hidden ? 5000 : 1000;
+      timer = window.setTimeout(async () => {
+        await refresh();
+        schedule();
+      }, delay);
+    };
+    void refresh();
+    schedule();
+
+    const onVisibility = () => {
+      // 可见性切换时立刻拉一次快照并重新排队，
+      // 否则要等上一轮的长计时器走完
+      window.clearTimeout(timer);
+      void refresh();
+      schedule();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
     void listen("shell://state", () => void refresh()).then((fn) => {
       unlisten = fn;
     });
 
     // 托盘菜单要求打开某个面板。
     // 面板的开关状态归 React 管，后端只发意图，不直接操作界面。
-    let unlistenPanel: (() => void) | undefined;
     void listen<string>("shell://open-panel", (e) => {
       if (e.payload === "diagnostics") setDiagOpen(true);
       else if (e.payload === "settings") setSettingsOpen(true);
@@ -70,18 +105,26 @@ export default function App() {
 
     // DSH 版本检查结果。启动后会自动查一次，托盘的「检查 DSH 更新」
     // 和设置面板里的按钮也走同一条事件 —— 三处共用一个展示逻辑。
-    let unlistenUpdate: (() => void) | undefined;
     void listen<UpdateStatus>("shell://update", (e) => {
       setUpdate(e.payload);
     }).then((fn) => {
       unlistenUpdate = fn;
     });
 
+    // 壳自身版本检查结果（设置面板手动触发）
+    void listen<ShellUpdateStatus>("shell://shell-update", (e) => {
+      setShellUpdate(e.payload);
+    }).then((fn) => {
+      unlistenShellUpdate = fn;
+    });
+
     return () => {
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
       unlisten?.();
       unlistenPanel?.();
       unlistenUpdate?.();
+      unlistenShellUpdate?.();
     };
   }, [refresh]);
 
@@ -147,9 +190,18 @@ export default function App() {
     void invoke("start_backend", { restart: true }).then(refresh);
   }, [refresh]);
 
+  /** 首次启动（idle 态）：不是"重启"，只是开始 */
+  const startFresh = useCallback(() => {
+    void invoke("start_backend", { restart: false }).then(refresh);
+  }, [refresh]);
+
   const stop = useCallback(() => {
     void invoke("stop_backend").then(refresh);
   }, [refresh]);
+
+  const reloadChat = useCallback(() => {
+    void invoke("chat_reload").catch((e) => setNotice(String(e)));
+  }, []);
 
   /**
    * 接管端口上已有的那个 DSH 实例。
@@ -186,9 +238,72 @@ export default function App() {
     }
   }, [refresh]);
 
+  /** 失败面板直达：直接换端口并保存（自动触发重启） */
+  const changePort = useCallback(
+    async (port: number) => {
+      if (!snap) return;
+      setNotice(null);
+      try {
+        await invoke("update_settings", { next: { ...snap.settings, port } });
+      } catch (e) {
+        setNotice(typeof e === "string" ? e : String(e));
+      } finally {
+        await refresh();
+      }
+    },
+    [snap, refresh],
+  );
+
+  /** 失败面板直达：开启 npx 兜底并保存（自动触发重启） */
+  const enableNpx = useCallback(async () => {
+    if (!snap) return;
+    setNotice(null);
+    try {
+      await invoke("update_settings", {
+        next: { ...snap.settings, allowNpx: true },
+      });
+    } catch (e) {
+      setNotice(typeof e === "string" ? e : String(e));
+    } finally {
+      await refresh();
+    }
+  }, [snap, refresh]);
+
   const state = snap?.state;
   const isReady = state?.status === "ready";
   const busy = state?.status === "starting" || state?.status === "healing";
+
+  // ---- 键盘快捷键 ---------------------------------------------------------
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      // Esc：先关设置，再关诊断（两个抽屉理论上可同时开）
+      if (e.key === "Escape") {
+        if (settingsOpen) setSettingsOpen(false);
+        else if (diagOpen) setDiagOpen(false);
+        return;
+      }
+      // Ctrl+,：打开设置（桌面应用的通行约定）
+      if (e.ctrlKey && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen(true);
+        return;
+      }
+      // Ctrl+Shift+D：诊断
+      if (e.ctrlKey && e.shiftKey && (e.key === "D" || e.key === "d")) {
+        e.preventDefault();
+        setDiagOpen(true);
+        return;
+      }
+      // F5 / Ctrl+R：重载 DSH 页面（不是刷新控制台——
+      // 控制台被刷新会丢运行状态，用户要的几乎总是"页面挂了刷一下"）
+      if (isReady && (e.key === "F5" || (e.ctrlKey && (e.key === "r" || e.key === "R")))) {
+        e.preventDefault();
+        reloadChat();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isReady, reloadChat, settingsOpen, diagOpen]);
 
   /**
    * 复制升级命令到剪贴板。
@@ -207,22 +322,60 @@ export default function App() {
     }
   }, []);
 
+  const copyUrl = useCallback(async () => {
+    if (!readyUrl) return;
+    // 复制的是地址本身；带 token 的 URL 等于钥匙，不进剪贴板
+    const bare = new URL(readyUrl);
+    bare.search = "";
+    try {
+      await navigator.clipboard.writeText(bare.toString());
+      setUrlCopied(true);
+      window.setTimeout(() => setUrlCopied(false), 1500);
+    } catch {
+      setNotice("复制失败");
+    }
+  }, [readyUrl]);
+
   return (
     <div className="app">
       <header className="header">
-        <span className="brand">DSH</span>
+        <span className="brand">
+          <span className="brand-logo" aria-hidden="true">
+            D
+          </span>
+          DSH
+        </span>
         <StatusBadge state={state} />
+
+        {isReady && (
+          <button
+            className="addr"
+            onClick={() => void copyUrl()}
+            title="复制本机访问地址（不含凭证；给其它工具接 DSH 时用）"
+          >
+            {urlCopied ? "已复制" : `127.0.0.1:${snap?.settings.port ?? ""}`}
+          </button>
+        )}
 
         <span className="spacer" />
 
         {isReady && (
-          <button
-            className="ghost"
-            onClick={() => void invoke("open_in_browser")}
-            title="用系统默认浏览器打开同一个页面"
-          >
-            用浏览器打开
-          </button>
+          <>
+            <button
+              className="ghost"
+              onClick={reloadChat}
+              title="重新加载 DSH 页面（F5 / Ctrl+R）"
+            >
+              刷新页面
+            </button>
+            <button
+              className="ghost"
+              onClick={() => void invoke("open_in_browser")}
+              title="用系统默认浏览器打开同一个页面"
+            >
+              用浏览器打开
+            </button>
+          </>
         )}
         <button className="ghost" onClick={restart} disabled={busy}>
           {busy ? "启动中…" : "重启后端"}
@@ -230,46 +383,75 @@ export default function App() {
         <button className="ghost" onClick={stop} disabled={busy || !isReady}>
           停止
         </button>
-        <button onClick={() => setDiagOpen(true)}>诊断</button>
-        <button onClick={() => setSettingsOpen(true)}>设置</button>
+        <button onClick={() => setDiagOpen(true)} title="Ctrl+Shift+D">
+          诊断
+        </button>
+        <button onClick={() => setSettingsOpen(true)} title="Ctrl+,">
+          设置
+        </button>
       </header>
+
+      {/* 横幅放在 header 与 main **之间**，而不是 main 内部——
+          聊天页就绪后原生子 WebView 会盖满 main（原生控件永远绘制在
+          DOM 之上），横幅放里面就永远看不见。这是 bug 修复，不是布局偏好。 */}
+      {(notice ||
+        update?.status === "available" ||
+        shellUpdate?.status === "available") && (
+        <div className="notices">
+          {notice && (
+            <div className="notice" role="alert">
+              <span>{notice}</span>
+              <span className="spacer" />
+              <button className="ghost" onClick={() => setNotice(null)}>
+                知道了
+              </button>
+            </div>
+          )}
+
+          {update?.status === "available" && (
+            <div className="notice info" role="status">
+              <span>
+                DSH 有新版本：v{update.current} → <strong>v{update.latest}</strong>
+              </span>
+              <span className="spacer" />
+              <button
+                className="ghost"
+                onClick={() => void copyCommand(update.command)}
+                title="复制升级命令，在终端里自行执行"
+              >
+                {copied ? "已复制" : "复制升级命令"}
+              </button>
+              <button className="ghost" onClick={() => setUpdate(null)}>
+                忽略
+              </button>
+            </div>
+          )}
+
+          {shellUpdate?.status === "available" && (
+            <div className="notice info" role="status">
+              <span>
+                DSH Shell 有新版本：v{shellUpdate.current} →{" "}
+                <strong>v{shellUpdate.latest}</strong>
+              </span>
+              <span className="spacer" />
+              <button
+                className="ghost"
+                onClick={() => void invoke("open_shell_releases")}
+                title="到 Releases 页手动下载新版本"
+              >
+                前往下载
+              </button>
+              <button className="ghost" onClick={() => setShellUpdate(null)}>
+                忽略
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="main">
         {/* 原生子 WebView 覆盖在这块区域上；这里只负责提供尺寸 */}
         <div className="chat-host" ref={hostRef} />
-
-        {(notice || update?.status === "available") && (
-          <div className="notices">
-            {notice && (
-              <div className="notice" role="alert">
-                <span>{notice}</span>
-                <span className="spacer" />
-                <button className="ghost" onClick={() => setNotice(null)}>
-                  知道了
-                </button>
-              </div>
-            )}
-
-            {update?.status === "available" && (
-              <div className="notice info" role="status">
-                <span>
-                  DSH 有新版本：v{update.current} → <strong>v{update.latest}</strong>
-                </span>
-                <span className="spacer" />
-                <button
-                  className="ghost"
-                  onClick={() => void copyCommand(update.command)}
-                  title="复制升级命令，在终端里自行执行"
-                >
-                  {copied ? "已复制" : "复制升级命令"}
-                </button>
-                <button className="ghost" onClick={() => setUpdate(null)}>
-                  忽略
-                </button>
-              </div>
-            )}
-          </div>
-        )}
 
         {!isReady && (
           <div className="overlay">
@@ -291,6 +473,8 @@ export default function App() {
                 onSettings={() => setSettingsOpen(true)}
                 onTakeover={takeover}
                 onReuse={reuse}
+                onChangePort={changePort}
+                onEnableNpx={enableNpx}
               />
             )}
             {(!state || state.status === "idle") && (
@@ -298,22 +482,42 @@ export default function App() {
                 <h2>{snap ? "尚未启动" : "正在初始化…"}</h2>
                 <p className="lead">
                   {snap
-                    ? "点上方「重启后端」即可开始启动 DSH 服务。"
+                    ? "点下面的按钮启动 DSH 服务，过程无需人工干预。"
                     : "正在读取本程序的后端状态。"}
                 </p>
+                {snap && (
+                  <div className="actions">
+                    <button className="primary" onClick={startFresh}>
+                      启动 DSH
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
         )}
 
         {diagOpen && snap && (
-          <DiagnosticsPanel snapshot={snap} onClose={() => setDiagOpen(false)} />
+          <DiagnosticsPanel
+            snapshot={snap}
+            onClose={() => setDiagOpen(false)}
+            onRetry={restart}
+            onSettings={() => setSettingsOpen(true)}
+            onTakeover={takeover}
+            onReuse={reuse}
+            onChangePort={changePort}
+            onEnableNpx={enableNpx}
+          />
         )}
         {settingsOpen && snap && (
           <SettingsPanel
             settings={snap.settings}
             update={update}
+            shellUpdate={shellUpdate}
+            version={snap.version}
+            dataDir={snap.dataDir}
             onCheckUpdate={() => void invoke("check_dsh_update")}
+            onCheckShellUpdate={() => void invoke("check_shell_update")}
             onClose={() => setSettingsOpen(false)}
             onSaved={() => void refresh()}
           />
@@ -349,10 +553,19 @@ function StatusBadge({ state }: { state: BackendState | undefined }) {
         </span>
       );
     case "ready":
+      // 复用外部实例模式必须让用户看得见：此模式下任务完成通知不可用、
+      // 登录态过期会 401，两者都与"托管"体验不同
       return (
-        <span className="badge ok">
+        <span
+          className={state.owned ? "badge ok" : "badge warn"}
+          title={
+            state.owned
+              ? "后端由本程序托管"
+              : "正在复用你自己启动的 DSH 实例：任务完成通知不可用；登录态过期时用「重启后端」接管"
+          }
+        >
           <span className="dot" />
-          已就绪
+          {state.owned ? "已就绪" : "已就绪 · 复用实例"}
         </span>
       );
     case "healing":
