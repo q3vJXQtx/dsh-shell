@@ -130,11 +130,13 @@ textarea {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 0 12px;
+  padding: 0 0 0 12px;
   height: 46px;
   flex: 0 0 auto;
   border-bottom: 1px solid var(--border);
   background: var(--bg-subtle);
+  /* 自绘标题栏：本行本身是拖拽区（data-tauri-drag-region） */
+  user-select: none;
 }
 
 .header .brand {
@@ -162,6 +164,96 @@ textarea {
 
 .header .spacer {
   flex: 1;
+  align-self: stretch;
+}
+
+/* 按钮组之间的细分隔线：把"页面操作 / 面板入口 / 窗口控制"三组分开 */
+.header-sep {
+  align-self: center;
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  flex: 0 0 auto;
+}
+
+/* 纯图标工具按钮：中文文字收进 title 提示，窄窗口不再挤 */
+button.tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 8px;
+  color: var(--text-dim);
+}
+
+button.tool:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--bg-inset);
+  border-color: transparent;
+}
+
+/* 停止是"让运行中的东西停下来"：悬停给出警示色 */
+button.tool.danger:hover:not(:disabled) {
+  color: var(--err);
+  background: var(--err-soft);
+}
+
+/* 重启进行中的小转圈 */
+.tool-spin {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  animation: spin 0.9s linear infinite;
+}
+
+/* 图标 + 文字的按钮（诊断 / 设置） */
+button.labeled {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim);
+}
+
+button.labeled:hover:not(:disabled) {
+  color: var(--text);
+}
+
+/* ---------- 自绘窗口控制按钮 ---------- */
+/* Windows 惯例：等宽方块、无描边；关闭悬停整块变红。
+   tabIndex=-1：窗口控制不该在 Tab 序列里（Esc/快捷键已覆盖核心操作）。 */
+.win-controls {
+  display: flex;
+  align-self: stretch;
+  margin-left: 6px;
+  flex: 0 0 auto;
+}
+
+.win-btn {
+  width: 46px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-dim);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  transition: background 0.12s var(--ease), color 0.12s var(--ease);
+}
+
+.win-btn:hover:not(:disabled) {
+  background: var(--bg-inset);
+  color: var(--text);
+  border-color: transparent;
+}
+
+.win-btn.close:hover:not(:disabled) {
+  background: #e81123;
+  color: #fff;
+}
+
+.win-btn:active:not(:disabled) {
+  transform: none;
 }
 
 .main {
@@ -284,6 +376,9 @@ input:focus-visible {
 
 /* 顶栏的本机访问地址徽章：可点复制（不含凭证），方便填给其它工具 */
 button.addr {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-family: var(--mono);
   font-size: 11.5px;
   padding: 2px 9px;
@@ -291,6 +386,10 @@ button.addr {
   background: var(--bg);
   border-color: var(--border);
   color: var(--text-dim);
+}
+
+button.addr svg {
+  opacity: 0.7;
 }
 
 button.addr:hover:not(:disabled) {

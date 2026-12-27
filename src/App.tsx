@@ -1,11 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import DiagnosticsPanel from "./components/DiagnosticsPanel";
 import FailurePanel from "./components/FailurePanel";
 import PhasePanel, { HealingPanel } from "./components/PhasePanel";
 import SettingsPanel from "./components/SettingsPanel";
+import {
+  IconClose,
+  IconCopy,
+  IconDiagnostics,
+  IconExternal,
+  IconMaximize,
+  IconMinimize,
+  IconRefresh,
+  IconRestart,
+  IconRestore,
+  IconSettings,
+  IconStop,
+} from "./Icons";
 import type {
   BackendState,
   Bounds,
@@ -13,6 +27,61 @@ import type {
   Snapshot,
   UpdateStatus,
 } from "./types";
+
+/**
+ * 自绘窗口控制（最小化 / 最大化还原 / 关闭）。
+ *
+ * 系统标题栏已去掉（decorations: false），这三个按钮是唯一的窗口控制入口：
+ * - 关闭走 Tauri 的 close()，仍会触发 CloseRequested——
+ *   "关窗进托盘"与托盘不可用降级真退出的语义完全不变；
+ * - 最大化状态靠 tauri://resize 事件 + isMaximized() 查询同步，
+ *   决定显示最大化还是还原图标。
+ */
+function WindowControls() {
+  const [maximized, setMaximized] = useState(false);
+  const win = getCurrentWindow();
+
+  useEffect(() => {
+    void win.isMaximized().then(setMaximized);
+    let unlisten: (() => void) | undefined;
+    void listen("tauri://resize", () => {
+      void win.isMaximized().then(setMaximized);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => unlisten?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  return (
+    <div className="win-controls">
+      <button
+        className="win-btn"
+        title="最小化"
+        onClick={() => void win.minimize()}
+        tabIndex={-1}
+      >
+        <IconMinimize />
+      </button>
+      <button
+        className="win-btn"
+        title={maximized ? "还原" : "最大化"}
+        onClick={() => void win.toggleMaximize()}
+        tabIndex={-1}
+      >
+        {maximized ? <IconRestore /> : <IconMaximize />}
+      </button>
+      <button
+        className="win-btn close"
+        title="关闭（收进托盘）"
+        onClick={() => void win.close()}
+        tabIndex={-1}
+      >
+        <IconClose />
+      </button>
+    </div>
+  );
+}
 
 /**
  * 应用外壳。
@@ -338,8 +407,11 @@ export default function App() {
 
   return (
     <div className="app">
-      <header className="header">
-        <span className="brand">
+      {/* 自绘标题栏：data-tauri-drag-region 标注的区域可拖动窗口、
+          双击切换最大化；交互控件（按钮/徽章）不拖拽。
+          窗口控制按钮集中最右，系统标题栏已被 decorations:false 移除。 */}
+      <header className="header" data-tauri-drag-region>
+        <span className="brand" data-tauri-drag-region>
           <span className="brand-logo" aria-hidden="true">
             D
           </span>
@@ -353,42 +425,69 @@ export default function App() {
             onClick={() => void copyUrl()}
             title="复制本机访问地址（不含凭证；给其它工具接 DSH 时用）"
           >
+            <IconCopy />
             {urlCopied ? "已复制" : `127.0.0.1:${snap?.settings.port ?? ""}`}
           </button>
         )}
 
-        <span className="spacer" />
+        <span className="spacer" data-tauri-drag-region />
 
         {isReady && (
           <>
             <button
-              className="ghost"
+              className="ghost tool"
               onClick={reloadChat}
               title="重新加载 DSH 页面（F5 / Ctrl+R）"
             >
-              刷新页面
+              <IconRefresh />
             </button>
             <button
-              className="ghost"
+              className="ghost tool"
               onClick={() => void invoke("open_in_browser")}
               title="用系统默认浏览器打开同一个页面"
             >
-              用浏览器打开
+              <IconExternal />
             </button>
+            <span className="header-sep" aria-hidden="true" />
           </>
         )}
-        <button className="ghost" onClick={restart} disabled={busy}>
-          {busy ? "启动中…" : "重启后端"}
+        <button
+          className="ghost tool"
+          onClick={restart}
+          disabled={busy}
+          title={busy ? "正在启动中…" : "重启后端进程"}
+        >
+          {busy ? <span className="tool-spin" /> : <IconRestart />}
         </button>
-        <button className="ghost" onClick={stop} disabled={busy || !isReady}>
-          停止
+        <button
+          className="ghost tool danger"
+          onClick={stop}
+          disabled={busy || !isReady}
+          title="停止本程序托管的 DSH 进程"
+        >
+          <IconStop />
         </button>
-        <button onClick={() => setDiagOpen(true)} title="Ctrl+Shift+D">
+
+        <span className="header-sep" aria-hidden="true" />
+
+        <button
+          className="ghost labeled"
+          onClick={() => setDiagOpen(true)}
+          title="诊断信息（Ctrl+Shift+D）"
+        >
+          <IconDiagnostics />
           诊断
         </button>
-        <button onClick={() => setSettingsOpen(true)} title="Ctrl+,">
+        <button
+          className="ghost labeled"
+          onClick={() => setSettingsOpen(true)}
+          title="设置（Ctrl+,）"
+        >
+          <IconSettings />
           设置
         </button>
+
+        <WindowControls />
       </header>
 
       {/* 横幅放在 header 与 main **之间**，而不是 main 内部——

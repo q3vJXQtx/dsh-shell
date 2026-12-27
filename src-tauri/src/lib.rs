@@ -953,6 +953,13 @@ pub fn run() {
             // 所有 WebView（控制台、聊天）都作为子视图显式添加。
             let mut window_builder = tauri::window::WindowBuilder::new(app, chat::MAIN_WINDOW)
                 .title(chat::MAIN_WINDOW_TITLE)
+                // 沉浸式自绘标题栏：系统标题栏去掉，品牌/状态/操作与窗口控制
+                // 融进 React 画的一条自绘栏里（拖拽走 data-tauri-drag-region，
+                // 关闭按钮仍触发 CloseRequested，"关窗进托盘"语义不变）。
+                // shadow(true) 用 DWM 给无边框窗口补回系统投影，
+                // 否则窗口会"贴"在桌面上没有层次。
+                .decorations(false)
+                .shadow(true)
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(720.0, 520.0);
 
