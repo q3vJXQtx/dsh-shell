@@ -31,6 +31,37 @@ use serde::{Deserialize, Serialize};
 /// 默认监听端口（与 dsh 默认一致）
 pub const DEFAULT_PORT: u16 = 3080;
 
+/// DSH 版本检查跟踪的发布频道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// 只跟踪正式版（默认）
+    Latest,
+    /// 跟踪 rc 预览版（registry dist-tags 里的 `rc` 标签；缺失时回退 latest）
+    Rc,
+}
+
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        Self::Latest
+    }
+}
+
+/// 主窗口的几何信息（**逻辑像素**）。
+///
+/// 保存的是窗口退出时的状态，下次启动时恢复——
+/// 常驻托盘的工具每次打开都回到固定大小会很烦。
+/// `maximized` 为真时只记"是最大化"，坐标与尺寸不参与恢复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
 /// 版本检查等**外网请求**的代理方式。
 ///
 /// 注意作用范围：只影响壳自己发起的出站请求（目前就是 DSH 版本检查）。
@@ -73,8 +104,6 @@ pub struct Settings {
     /// 键的格式见 [`crate::lifecycle::supports_no_open`]：`<可执行文件路径>@<版本>`。
     /// **注意键里带版本**，这是与参考项目的关键差异。
     pub no_open_support: HashMap<String, bool>,
-    /// 诊断面板是否常驻展开
-    pub diagnostics_expanded: bool,
     /// 关闭窗口时是否最小化到托盘而非退出
     pub close_to_tray: bool,
     /// 会话跑完时是否发送 Windows 通知（见 [`crate::notify`]）。
@@ -83,6 +112,20 @@ pub struct Settings {
     /// 必须给一个关掉它的地方。且关闭后连事件流都不必订阅，
     /// 顺带省掉一个常驻的 WebSocket 连接。
     pub notify_on_finish: bool,
+    /// 会话开始跑时是否发送通知（默认关："开始跑"通常不需要打扰，
+    /// "跑完了/出错了/等你审批"才是值得抬手看的时刻）
+    pub notify_on_start: bool,
+    /// 会话出错时是否发送通知
+    pub notify_on_error: bool,
+    /// 会话等待审批/提问时是否发送通知。
+    ///
+    /// 这类事件意味着**任务被卡住了**，不提醒用户可能一直挂着——
+    /// 与"完成通知"是同一痛点，默认开启。
+    pub notify_on_approval: bool,
+    /// DSH 版本检查跟踪的发布频道（正式版 / rc 预览版）
+    pub update_channel: UpdateChannel,
+    /// 上次退出时主窗口的几何信息（下次启动恢复；`None` = 使用默认大小）
+    pub window_geometry: Option<WindowGeometry>,
     /// 是否把 DSH 页面发往 GitHub 的请求改走加速镜像（见 [`crate::inject`]）。
     ///
     /// 默认开启（国内直连 GitHub 基本不通），但**留了口子**：
@@ -106,9 +149,13 @@ impl Default for Settings {
             // 还得去 issue 里找怎么关。
             no_open: true,
             no_open_support: HashMap::new(),
-            diagnostics_expanded: false,
             close_to_tray: true,
             notify_on_finish: true,
+            notify_on_start: false,
+            notify_on_error: true,
+            notify_on_approval: true,
+            update_channel: UpdateChannel::default(),
+            window_geometry: None,
             gh_mirror: true,
             proxy_mode: ProxyMode::default(),
             proxy_url: None,
@@ -172,6 +219,58 @@ impl Settings {
     /// 清空 `--no-open` 探测缓存（供界面上的"重新探测"入口调用）
     pub fn clear_no_open_cache(&mut self) {
         self.no_open_support.clear();
+    }
+
+    /// 规范化代理地址：没有 scheme 的（如 `127.0.0.1:7890`）自动补 `http://`。
+    ///
+    /// 手填地址漏 scheme 是最常见的输入错误：`ureq::Proxy::new` 对无 scheme
+    /// 串会直接报错，而那条报错对用户来说是晦涩的。自动补全比报错更顺滑——
+    /// 本程序只支持 HTTP 系代理，补 `http://` 不会猜错方向。
+    pub fn normalize_proxy_url(&mut self) {
+        if let Some(url) = self
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !url.contains("://") {
+                self.proxy_url = Some(format!("http://{url}"));
+            } else {
+                self.proxy_url = Some(url.to_string());
+            }
+        }
+    }
+}
+
+/// 清理某个目录下带指定前缀的备份文件，只保留最新的 `keep` 个。
+///
+/// 背景：配置损坏备份（`settings.json.corrupt-*`）与陈旧锁备份
+/// （`.credentials.yaml.lock.stale-*`）都是「只建不清」的——
+/// 反复出问题的机器上它们会无限累积，与项目自己强调的
+/// 「日志要有上限」哲学不一致。按修改时间从旧到新删除。
+pub fn prune_prefixed_backups(dir: &Path, prefix: &str, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut matched: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix))
+        })
+        .filter_map(|p| {
+            let mtime = p.metadata().and_then(|m| m.modified()).ok()?;
+            Some((mtime, p))
+        })
+        .collect();
+
+    // 新的在前；保留前面 keep 个，其余删除
+    matched.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in matched.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -318,6 +417,99 @@ mod tests {
         assert!(warn.is_none());
         assert_eq!(loaded.proxy_mode, ProxyMode::Custom);
         assert_eq!(loaded.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn proxy_url_without_scheme_is_normalized() {
+        let mut s = Settings::default();
+        s.proxy_mode = ProxyMode::Custom;
+        s.proxy_url = Some("127.0.0.1:7890".into());
+        s.normalize_proxy_url();
+        assert_eq!(s.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
+
+        // 已带 scheme 的原样保留
+        s.proxy_url = Some("https://proxy.example.com:8443".into());
+        s.normalize_proxy_url();
+        assert_eq!(
+            s.proxy_url.as_deref(),
+            Some("https://proxy.example.com:8443")
+        );
+
+        // 空值不处理
+        s.proxy_url = None;
+        s.normalize_proxy_url();
+        assert_eq!(s.proxy_url, None);
+    }
+
+    #[test]
+    fn backup_pruning_keeps_only_the_newest() {
+        let dir = std::env::temp_dir().join("dsh_shell_prune_test");
+        let _ = fs::create_dir_all(&dir);
+        for i in 0..5 {
+            let p = dir.join(format!("settings.json.corrupt-{i}"));
+            fs::write(&p, "x").unwrap();
+            // Windows 的 mtime 分辨率可能不足，显式错开修改时间
+            let _ = set_mtime(&p, std::time::SystemTime::now() - std::time::Duration::from_secs(600 - i as u64));
+        }
+        prune_prefixed_backups(&dir, "settings.json.corrupt-", 2);
+
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 2, "应只保留 2 个最新备份，实际: {left:?}");
+        assert!(left.contains(&"settings.json.corrupt-4".to_string()), "最新的一定在");
+        assert!(left.contains(&"settings.json.corrupt-3".to_string()), "次新的也要在");
+        for e in fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+
+    #[cfg(windows)]
+    fn set_mtime(p: &Path, t: std::time::SystemTime) -> std::io::Result<()> {
+        let f = fs::OpenOptions::new().write(true).open(p)?;
+        f.set_modified(t)
+    }
+
+    #[cfg(not(windows))]
+    fn set_mtime(_p: &Path, _t: std::time::SystemTime) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn new_notify_fields_roundtrip_with_defaults() {
+        // 旧配置文件缺新字段 → 全部落到默认值（向前兼容）
+        let p = tmp("notify_fields");
+        fs::write(&p, r#"{"port": 3099}"#).unwrap();
+        let (s, warn) = Settings::load(&p);
+        assert!(warn.is_none());
+        assert!(s.notify_on_finish);
+        assert!(!s.notify_on_start, "「任务开始」通知默认关闭");
+        assert!(s.notify_on_error);
+        assert!(s.notify_on_approval);
+        assert_eq!(s.update_channel, UpdateChannel::Latest);
+        assert_eq!(s.window_geometry, None);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn window_geometry_roundtrip() {
+        let p = tmp("geometry");
+        let mut s = Settings::default();
+        s.window_geometry = Some(WindowGeometry {
+            x: 120,
+            y: 80,
+            width: 1280,
+            height: 860,
+            maximized: false,
+        });
+        s.save(&p).unwrap();
+        let (loaded, warn) = Settings::load(&p);
+        assert!(warn.is_none());
+        assert_eq!(loaded.window_geometry, s.window_geometry);
         let _ = fs::remove_file(&p);
     }
 }

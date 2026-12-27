@@ -286,14 +286,6 @@ pub fn clear_child_tail() {
     }
 }
 
-/// 是否包含某个片段（用于识别崩溃签名）
-pub fn child_tail_contains(needle: &str) -> bool {
-    child_tail()
-        .lock()
-        .map(|q| q.iter().any(|l| l.contains(needle)))
-        .unwrap_or(false)
-}
-
 /// 取全部日志（前端展示用）
 ///
 /// 返回顺序为**最早 → 最新**，与 [`Snapshot`](crate::Snapshot) 的约定一致。
@@ -368,13 +360,6 @@ mod tests {
         assert!(lines.len() <= CHILD_TAIL_CAP);
         // 最新的那行一定在
         assert!(snap.contains(&format!("line{}", CHILD_TAIL_CAP + 19)));
-    }
-
-    #[test]
-    fn child_tail_contains_works() {
-        push_child_output("atomic-write: timed out waiting for the writer lock");
-        assert!(child_tail_contains("writer lock"));
-        assert!(!child_tail_contains("不存在的片段xyz"));
     }
 
     #[test]

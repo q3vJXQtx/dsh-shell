@@ -77,13 +77,6 @@ pub enum ProbeResult {
     Error(String),
 }
 
-impl ProbeResult {
-    /// 端口上是否有任何 HTTP 响应（宽松判断，用于等待循环）
-    pub fn has_response(&self) -> bool {
-        matches!(self, ProbeResult::Responding(_))
-    }
-}
-
 /// 探测目标端口。
 ///
 /// `token` 传入时会带上它，从而能区分"已认证"与"需要 token"。
@@ -193,13 +186,6 @@ mod tests {
             other => panic!("应识别为未知服务，实际 {other:?}"),
         }
         assert!(!k.is_dsh());
-    }
-
-    #[test]
-    fn probe_result_has_response() {
-        assert!(ProbeResult::Responding(ServiceKind::DshNeedsToken).has_response());
-        assert!(!ProbeResult::Refused.has_response());
-        assert!(!ProbeResult::Timeout.has_response());
     }
 
     #[test]

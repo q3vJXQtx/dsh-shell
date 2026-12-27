@@ -208,6 +208,8 @@ pub fn build_candidates(ctx: &CandidateContext) -> Vec<Candidate> {
 /// 在 PATH 中查找**可被 CreateProcess 直接启动**的可执行文件。
 ///
 /// 自己实现而不用 `which` crate：逻辑足够简单，省一个依赖。
+/// 除启动候选链外，`update`（探测 pnpm/yarn）与 `shell`（Node 预检
+/// 找 `node`）也会用到，因此是 `pub(crate)`。
 ///
 /// # Windows 上必须优先带扩展名的候选（实测踩过的坑）
 ///
@@ -225,7 +227,7 @@ pub fn build_candidates(ctx: &CandidateContext) -> Vec<Candidate> {
 ///
 /// 因此这里在 Windows 上**完全不考虑无扩展名的文件**：
 /// 一个没有扩展名的文件在 Windows 上本来就无法直接执行。
-fn which(name: &str) -> Option<String> {
+pub(crate) fn which(name: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
 
@@ -549,25 +551,6 @@ fn first_meaningful_line(text: &str) -> String {
         .collect()
 }
 
-/// 等待端口上出现响应
-pub fn wait_for_ready(
-    port: u16,
-    deadline: std::time::Duration,
-    mut should_abort: impl FnMut() -> bool,
-) -> Option<crate::probe::ServiceKind> {
-    let start = std::time::Instant::now();
-    while start.elapsed() < deadline {
-        if should_abort() {
-            return None;
-        }
-        if let crate::probe::ProbeResult::Responding(kind) = crate::probe::probe(port, None) {
-            return Some(kind);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(600));
-    }
-    None
-}
-
 /// 判断 dsh 是否支持 `--no-open`。
 ///
 /// 参考项目用 `dsh web --help` 探测并把结果**永久缓存**在 settings.json，
@@ -592,12 +575,12 @@ pub fn supports_no_open(dsh_program: &str, cache: &mut crate::settings::Settings
     supported
 }
 
-/// 取 dsh 版本号（用于缓存键）
+/// 取 dsh（或任意程序）版本号（用于缓存键与 Node 预检）。
 ///
 /// **每次启动都会执行** —— 缓存键要先拿到版本才能算，所以躲不开。
 /// 因此这里两件事都不能出错：不能闪黑窗（[`hide_console`]），也不能卡住
 /// （[`output_with_timeout`]）。原先这两样漏了，用户每次启动都会看到一闪而过的黑框。
-fn probe_version(program: &str) -> Option<String> {
+pub(crate) fn probe_version(program: &str) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.arg("--version");
     hide_console(&mut cmd);
