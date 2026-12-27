@@ -48,6 +48,12 @@ use tauri::{LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuil
 pub const CHAT_LABEL: &str = "chat";
 /// 主窗口标签
 pub const MAIN_WINDOW: &str = "main";
+/// 主窗口标题。
+///
+/// 单实例唤回按这个标题 `FindWindowW`（见 [`crate::single_instance`]），
+/// 所以它必须是常量、且**只有主窗口**能用——降级聊天窗口用了别的标题
+/// （"DSH Chat"），否则第二实例可能把聊天窗口误当主窗口唤回。
+pub const MAIN_WINDOW_TITLE: &str = "DSH";
 
 /// 聊天视图的尺寸与位置（逻辑像素）
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -116,6 +122,14 @@ impl ChatView {
     pub fn has_content(&self) -> bool {
         self.lock().loaded_url.is_some()
     }
+
+    /// 是否已连续失败到上限、降级为独立窗口模式。
+    ///
+    /// 诊断报告用：降级模式下"窗口内嵌"失效这个事实必须能被查到，
+    /// 否则"为什么多了一个窗口"只能靠猜。
+    pub fn is_degraded(&self) -> bool {
+        self.lock().embed_failures >= EMBED_RETRY_LIMIT
+    }
 }
 
 /// 只放行 http/https 交给系统浏览器。
@@ -171,12 +185,27 @@ pub fn load(app: &tauri::AppHandle, chat: &ChatView, url: &str) -> Result<(), St
         .get_window(MAIN_WINDOW)
         .ok_or_else(|| "主窗口不存在".to_string())?;
 
-    let bounds = chat.lock().bounds.unwrap_or(Bounds {
+    let mut bounds = chat.lock().bounds.unwrap_or(Bounds {
         x: 0.0,
         y: 0.0,
         width: 800.0,
         height: 600.0,
     });
+    // 0 宽/高的 bounds（面板把聊天区挤没了、或前端上报了坏矩形）
+    // 不该照单全收——拿它创建 WebView 就是一个不可见、点不到的空壳。
+    // `is_usable` 此前只有测试在用，这里把它接上生产路径。
+    if !bounds.is_usable() {
+        crate::logging::warn(
+            "聊天区域尺寸无效，暂用默认尺寸创建",
+            format!("({:.0},{:.0}) {:.0}×{:.0}", bounds.x, bounds.y, bounds.width, bounds.height),
+        );
+        bounds = Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 800.0,
+            height: 600.0,
+        };
+    }
 
     // 注入内容取决于用户的 GitHub 镜像开关，因此在建视图前先读一次配置
     let gh_mirror = app
@@ -299,7 +328,9 @@ fn navigate_detached(app: &tauri::AppHandle, url: &tauri::Url) -> Result<(), Str
     let opener_app = app.clone();
 
     WebviewWindowBuilder::new(app, "dsh-chat", WebviewUrl::External(url.clone()))
-        .title("DSH")
+        // 标题刻意与主窗口不同：单实例唤回按标题 `FindWindowW("DSH")`，
+        // 若这里也叫 "DSH"，第二实例可能把本窗口误当主窗口唤回。
+        .title("DSH Chat")
         .inner_size(1100.0, 800.0)
         .initialization_script(crate::inject::scripts(gh_mirror))
         .on_new_window(move |url, _features| {

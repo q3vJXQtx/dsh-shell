@@ -253,15 +253,16 @@ fn set_state(app: &AppHandle, shell: &Shell, next: BackendState) {
         let mut inner = lock(&shell.inner);
         inner.backend = next.clone();
     }
-    // 托盘提示文字跟着状态走：窗口藏进托盘时，悬停就能知道
-    // 后端是"已就绪"还是"启动失败"，不必先把它叫出来。
-    crate::tray::set_status(app, state_label(&next));
+    // 托盘提示文字与菜单可用性跟着状态走：窗口藏进托盘时，悬停就能知道
+    // 后端是"已就绪"还是"启动失败"；未就绪时"停止后端/用浏览器打开"
+    // 这类无意义的菜单项也会被禁用。
+    crate::tray::sync_state(app, &next);
     // 广播失败不影响后端运行（前端可能尚未挂载）
     let _ = app.emit("shell://state", next);
 }
 
 /// 状态的一句话标签（用于托盘提示文字）
-fn state_label(state: &BackendState) -> &'static str {
+pub(crate) fn state_label(state: &BackendState) -> &'static str {
     match state {
         BackendState::Idle => "未启动",
         BackendState::Starting { .. } => "启动中",
@@ -395,7 +396,7 @@ fn orchestrate(app: &AppHandle, shell: &Shell, gen: u64) {
         names.join("\n"),
     );
 
-    // ---- 阶段 2：预检（陈旧锁 / 端口占用）----------------------------------
+    // ---- 预检（陈旧锁 / 端口占用 / Node 版本）------------------------------
     if !is_current(shell, gen) {
         return;
     }
@@ -408,6 +409,8 @@ fn orchestrate(app: &AppHandle, shell: &Shell, gen: u64) {
         },
     );
     preflight_locks();
+    preflight_backups();
+    check_node_version();
 
     // 端口上是否已经有 DSH 在跑？
     if let ProbeResult::Responding(kind) = probe::probe(port, None) {
@@ -607,6 +610,14 @@ fn orchestrate(app: &AppHandle, shell: &Shell, gen: u64) {
             // 注意：发给前端的必须是**完整** URL（它要拿去导航），
             // 打码只针对会落盘/被导出的日志。
             let _ = app.emit("shell://ready", url);
+
+            // ---- 阶段 6：常驻监视（就绪 ≠ 一劳永逸）------------------------
+            //
+            // 此前进入 Ready 之后就再没有人看子进程了：DSH 运行期崩溃
+            // 只会表现为事件流断线、页面报错，状态机却永远停在"已就绪"，
+            // 整个自愈体系对运行期死亡完全失效。
+            // 这里起一个常驻线程盯着子进程，意外退出就走既有自愈链路。
+            spawn_ready_watcher(app.clone(), gen);
         }
         None => {
             // 特别重要的一种失败：**服务其实是好的**，只是缺凭证。
@@ -639,6 +650,109 @@ fn poll_child_exit(shell: &Shell) -> Option<Option<i32>> {
         Ok(None) => None,
         // 查询失败按"已退出"处理，避免死等
         Err(_) => Some(None),
+    }
+}
+
+/// 就绪后的常驻子进程监视。
+///
+/// # 与启动期等待循环的关系
+///
+/// 启动期（`orchestrate` 阶段 4）的循环本来就盯着子进程；缺口在
+/// **就绪之后**——那是自愈体系此前完全覆盖不到的盲区。这个线程
+/// 以 1.5 秒的节奏 `try_wait`，发现死亡就复用 [`handle_unexpected_death`]
+/// 走同一条自愈/失败路径（代际号沿用，快速崩溃计数继续累积）。
+///
+/// # 不会误伤"正常停止"
+///
+/// 用户主动停止（托盘/界面/退出）的路径都**先** `begin_shutdown`
+/// （代际号 +1）**再**杀子进程——所以杀掉的瞬间监视线程已经失效，
+/// 不会把主动停止误判成"意外死亡"再自愈重启。反过来，用户手动
+/// taskkill 了 DSH，那正是应该自愈的场景。
+fn spawn_ready_watcher(app: AppHandle, gen: u64) {
+    std::thread::spawn(move || {
+        let shell = app.state::<Shell>();
+        loop {
+            if !is_current(&shell, gen) {
+                return; // 重启/停止/退出：这一代监视器立即退役
+            }
+            if poll_child_exit(&shell).is_some() {
+                let tail = logging::child_tail_snapshot();
+                let reason = lifecycle::classify_failure(&tail);
+                logging::error(
+                    "运行中的 DSH 进程已退出",
+                    reason.summary(),
+                );
+                handle_unexpected_death(&app, &shell, gen, reason);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    });
+}
+
+/// 预检：Node 版本是否满足 DSH 的硬要求（`^22.19.0 || >=24.0.0`）。
+///
+/// **只警告、不阻塞**：用户可能用自定义路径指向一个自带运行时的 dsh，
+/// 或者未来 DSH 放宽了要求。这里的目的是把「装了老版本 Node、
+/// 启动必然失败」的用户从一句晦涩的崩溃输出里救出来——
+/// 在预检阶段就把答案说出来。
+fn check_node_version() {
+    let Some(node) = lifecycle::which("node") else {
+        // PATH 里没有 node：候选链若靠 DSH_CMD/自定义路径也可能跑得起来，
+        // 不在此处下结论（真正跑不起来时会有结构化的失败原因）
+        logging::info("PATH 中未找到 node，跳过 Node 版本预检", "");
+        return;
+    };
+    let Some(v) = lifecycle::probe_version(&node) else {
+        logging::warn("无法读取 node 版本，跳过 Node 版本预检", node);
+        return;
+    };
+
+    // 解析 "v22.19.0" / "22.19.0" → (22, 19)
+    let core = v.trim().trim_start_matches('v');
+    let mut segs = core.split('.');
+    let major: Option<u64> = segs.next().and_then(|s| s.parse().ok());
+    let minor: Option<u64> = segs.next().and_then(|s| s.parse().ok());
+
+    let ok = match (major, minor) {
+        (Some(22), Some(minor)) => minor >= 19,
+        (Some(m), _) if m >= 24 => true,
+        _ => false,
+    };
+    if ok {
+        logging::info("Node 版本满足 DSH 要求", format!("node {v}（{node}）"));
+    } else {
+        logging::warn(
+            "Node 版本可能不满足 DSH 要求",
+            format!(
+                "检测到 node {v}，而 DSH 要求 ^22.19.0 或 >=24.0.0。\
+                 若启动失败请先升级 Node.js（https://nodejs.org）"
+            ),
+        );
+    }
+}
+
+/// 预检：清理历史上累积的备份文件（配置损坏备份、陈旧锁备份）。
+///
+/// 这两类备份此前「只建不清」；在预检阶段顺手修剪，
+/// 与日志环形缓冲、日志文件轮转是同一条哲学。
+fn preflight_backups() {
+    // 数据目录里的 settings.json.corrupt-*
+    let data_dir = {
+        // orchestrate 里拿 Shell 要 app，这里从静态路径推导：
+        // 数据目录 = exe 旁 dsh-shell-data，直接用 logging 的目录即可
+        // （logging::init 用的就是数据目录）。
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .map(|d| crate::settings::data_dir(&d))
+    };
+    if let Some(dir) = data_dir {
+        crate::settings::prune_prefixed_backups(&dir, "settings.json.corrupt-", 5);
+    }
+    // 各 dsh home 下的 .credentials.yaml.lock.stale-*
+    for home in dsh_homes() {
+        crate::settings::prune_prefixed_backups(&home, ".credentials.yaml.lock.stale-", 5);
     }
 }
 

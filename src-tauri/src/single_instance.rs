@@ -20,8 +20,9 @@
 //! 而我们只需要"判断是否已有实例"这一件事，`windows-sys` 已经在依赖里了。
 //!
 //! 唤回窗口用 `FindWindowW` 按窗口标题查找。之所以敢用标题匹配：
-//! 本程序的窗口标题恒为 `DSH`（用户无法改名），且它必须是**顶层窗口**——
-//! 聊天视图是子窗口，不会被误匹配到。找不到时退化为一个说明性弹窗，
+//! 本程序的窗口标题恒为 [`crate::chat::MAIN_WINDOW_TITLE`]（用户无法改名），
+//! 且它必须是**顶层窗口**——聊天视图是子窗口，不会被误匹配到，
+//! 降级聊天窗口也用了不同的标题。找不到时退化为一个说明性弹窗，
 //! 绝不静默退出（静默退出会让用户以为程序坏了）。
 
 use crate::logging;
@@ -33,8 +34,12 @@ use crate::logging;
 #[cfg(windows)]
 const MUTEX_NAME: &str = "Local\\DSH-Shell-SingleInstance";
 
-/// 主窗口标题（与 `lib.rs` 里创建窗口时用的标题必须一致）
-const WINDOW_TITLE: &str = "DSH";
+/// 主窗口标题（单一事实源在 [`crate::chat::MAIN_WINDOW_TITLE`]）。
+///
+/// `FindWindowW` 按它查找已有实例的窗口——聊天 WebView 是子窗口不会被
+/// 误匹配；降级独立窗口刻意用了不同标题（"DSH Chat"），否则这里可能
+/// 把聊天窗口误当主窗口唤回。
+use crate::chat::MAIN_WINDOW_TITLE as WINDOW_TITLE;
 
 /// 尝试取得单实例所有权。
 ///

@@ -145,7 +145,14 @@ fn save_diagnostics(app: AppHandle) -> Result<String, String> {
     Ok(path.display().to_string())
 }
 
-/// 诊断报告里的环境摘要段
+/// 诊断报告里的环境摘要段。
+///
+/// # 排障时最常被追问的信息
+///
+/// 此前这里只有恒定的 `windows/x86_64`（由 `export_diagnostics` 的
+/// OS/ARCH 行提供）——Windows 的具体版本号、WebView2 Runtime 版本、
+/// 实际命中的 node/DSH 版本全都缺失，排障第一轮对话永远是在要这几样。
+/// 一次把答案写全，省一轮来回。
 fn diagnostics_env_summary(app: &AppHandle, shell: &Shell) -> String {
     let settings = shell.settings();
     let mut s = String::new();
@@ -165,7 +172,7 @@ fn diagnostics_env_summary(app: &AppHandle, shell: &Shell) -> String {
         settings.no_open_support.len()
     ));
     // 这两项在排障时经常被忽略：「任务完成时没收到通知」很可能只是开关关了，
-    // 「装插件失败」很可能只是镜像开着但对面不通。写在报告里省一轮来回问。
+    // 「装插件失败」很可能只是镜像开着但对面不通。写在报告里省一轮来回。
     s.push_str(&format!(
         "任务完成通知: {}\n",
         if settings.notify_on_finish {
@@ -187,6 +194,50 @@ fn diagnostics_env_summary(app: &AppHandle, shell: &Shell) -> String {
     } else {
         s.push_str("当前凭证: (无)\n");
     }
+
+    // ---- 环境版本 ----
+    s.push_str(&format!(
+        "\nWindows 版本: {}\n",
+        windows_display_version().unwrap_or_else(|| "(无法读取)".into())
+    ));
+    s.push_str(&format!(
+        "WebView2 Runtime: {}\n",
+        webview2_runtime_version().unwrap_or_else(|| "(未找到)".into())
+    ));
+    match lifecycle::which("node") {
+        Some(node) => {
+            s.push_str(&format!(
+                "Node: {}\n",
+                lifecycle::probe_version(&node)
+                    .map(|v| format!("{v}（{node}）"))
+                    .unwrap_or_else(|| format!("(读取失败，{node})"))
+            ));
+        }
+        None => s.push_str("Node: (PATH 中未找到)\n"),
+    }
+    s.push_str(&format!(
+        "DSH 版本: {}\n",
+        update::local_dsh_version(&settings)
+            .map(|v| format!("v{v}"))
+            .unwrap_or_else(|| "(未取得，可能只配置了 npx 兜底)".into())
+    ));
+
+    // 聊天视图是否处于降级模式（独立窗口）。
+    // （此前的实现是一句注释加 `let _ = app;`——降级这个事实在报告里查不到，
+    // 用户"为什么多了一个窗口"只能靠猜。）
+    let degraded = app
+        .try_state::<ChatView>()
+        .map(|c| c.is_degraded())
+        .unwrap_or(false);
+    s.push_str(&format!(
+        "聊天视图: {}\n",
+        if degraded {
+            "降级为独立窗口（窗口内嵌连续失败已达上限）"
+        } else {
+            "窗口内嵌（正常）"
+        }
+    ));
+
     // 候选链回放：排障时最想知道"到底找到了哪些启动方式"
     let ctx = lifecycle::CandidateContext {
         port: settings.port,
@@ -202,9 +253,133 @@ fn diagnostics_env_summary(app: &AppHandle, shell: &Shell) -> String {
     if cands.is_empty() {
         s.push_str("  (无)\n");
     }
-    // 聊天视图是否处于降级模式（独立窗口）
-    let _ = app;
+
+    // 从子进程输出里回放本次的启动 URL（打码）——token 缺失类问题的直接证据
+    let tail = logging::child_tail_snapshot();
+    if let Some(url) = token::extract_launch_url(&tail, settings.port) {
+        s.push_str(&format!("本次启动 URL: {}\n", token::mask_url(&url)));
+    }
+
+    // 本进程见过的未知事件类型：DSH 升级改了事件协议时，这里一眼见底
+    let unknown = notify::unknown_events_for_diagnostics();
+    if !unknown.is_empty() {
+        s.push_str("\n事件流中出现过的未处理事件类型:\n");
+        for k in unknown {
+            s.push_str(&format!("  {k}\n"));
+        }
+    }
+
+    // DSH 自己的合并配置（官方排障出口）。截断到 8KB：
+    // 完整 dump 可能很大，报告里只需要"一眼看出配了什么"的量。
+    if let Some(cands) = cands.iter().find(|c| !update::is_npx(&c.program)) {
+        s.push_str("\nDSH 合并配置（dsh --dump-config，截断至前 8KB）:\n");
+        match dump_dsh_config(&cands.program, cands.cwd.as_deref()) {
+            Some(text) => s.push_str(&text),
+            None => s.push_str("  (读取失败或超时)\n"),
+        }
+    }
     s
+}
+
+/// 跑一次 `dsh --dump-config`，截断到前 8KB。
+///
+/// 走 [`lifecycle::output_with_timeout`] 的 5 秒超时；若 DSH 输出超过
+/// 管道缓冲区，子进程会阻塞在写上直到超时被杀——最坏代价是白等 5 秒，
+/// 只发生在用户手动导出诊断时，可接受。
+fn dump_dsh_config(
+    program: &str,
+    cwd: Option<&std::path::Path>,
+) -> Option<String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg("--dump-config");
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    lifecycle::hide_console(&mut cmd);
+    let output = lifecycle::output_with_timeout(
+        &mut cmd,
+        std::time::Duration::from_secs(5),
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+    if text.chars().count() > 8 * 1024 {
+        text = text.chars().take(8 * 1024).collect();
+        text.push_str("\n…（已截断）");
+    }
+    Some(text)
+}
+
+/// Windows 的显示版本号（如 "24H2" / "23H2"），注册表读取。
+///
+/// `std::env::consts::OS` 恒为 "windows"，等于什么都没说；
+/// 排障真正要的是 Win10 还是 Win11、哪个版本。
+#[cfg(windows)]
+fn windows_display_version() -> Option<String> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+
+    let hkml = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let key = hkml
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .ok()?;
+    let build: String = key.get_value("CurrentBuildNumber").ok()?;
+    let display: Option<String> = key.get_value("DisplayVersion").ok();
+    let product: Option<String> = key.get_value("ProductName").ok();
+    Some(match (display, product) {
+        (Some(d), Some(p)) => format!("{p} {d} (build {build})"),
+        (Some(d), None) => format!("{d} (build {build})"),
+        (None, Some(p)) => format!("{p} (build {build})"),
+        (None, None) => format!("build {build}"),
+    })
+}
+
+#[cfg(not(windows))]
+fn windows_display_version() -> Option<String> {
+    None
+}
+
+/// WebView2 Runtime 版本（注册表读取，微软文档记载的固定 GUID）。
+///
+/// "窗口一片空白"的第一嫌疑就是 Runtime 缺失/过旧，
+/// 报告里直接带上版本，不用再让用户去跑版本查询命令。
+#[cfg(windows)]
+fn webview2_runtime_version() -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+
+    // 两个标准位置：机器级（WOW6432Node 视角）与用户级安装
+    let paths = [
+        (
+            r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+            HKEY_LOCAL_MACHINE,
+        ),
+        (
+            r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+            HKEY_LOCAL_MACHINE,
+        ),
+        (
+            r"Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}",
+            HKEY_CURRENT_USER,
+        ),
+    ];
+    for (path, hive) in paths {
+        let root = RegKey::predef(hive);
+        if let Ok(key) = root.open_subkey(path) {
+            if let Ok(pv) = key.get_value::<String, _>("pv") {
+                if !pv.is_empty() && pv != "0.0.0.0" {
+                    return Some(pv);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn webview2_runtime_version() -> Option<String> {
+    None
 }
 
 /// 紧凑时间戳（用于诊断文件名）
@@ -227,6 +402,15 @@ fn get_settings(shell: State<'_, Shell>) -> Settings {
 /// 只能自己猜到要点一下重启。
 #[tauri::command]
 async fn update_settings(app: AppHandle, next: Settings) -> Result<(), String> {
+    apply_settings(&app, next)
+}
+
+/// 保存配置的共用实现（命令与「恢复默认设置」走同一条路）。
+///
+/// 拆出来是因为此前只有 `update_settings` 一个入口；加了「恢复默认」后，
+/// 两处若各自写 diff/重启逻辑必然漂移——"从界面保存会自动重启、
+/// 从恢复默认却不重启"就是那种怪事。
+fn apply_settings(app: &AppHandle, mut next: Settings) -> Result<(), String> {
     // 端口校验。
     //
     // 前端输入框有 `min=1` 兜着，但配置文件是可以手改的 ——
@@ -241,6 +425,8 @@ async fn update_settings(app: AppHandle, next: Settings) -> Result<(), String> {
                 .into(),
         );
     }
+    // 手填代理地址漏 scheme 是最常见的输入错误，自动补全而不是报错
+    next.normalize_proxy_url();
 
     let (old, path) = {
         let shell = app.state::<Shell>();
@@ -277,7 +463,7 @@ async fn update_settings(app: AppHandle, next: Settings) -> Result<(), String> {
 
     if !reasons.is_empty() {
         logging::info("配置变更需要重启后端，已自动重启", reasons.join("；"));
-        shell::start_backend(&app, true);
+        shell::start_backend(app, true);
     }
     Ok(())
 }
@@ -310,7 +496,7 @@ fn recheck_no_open(app: AppHandle) -> Result<bool, String> {
         let r = lifecycle::supports_no_open(&first.program, &mut s);
         // 把探测结果写回内存与磁盘
         shell.replace_settings(s.clone());
-        let _ = s.save(&shell.data_dir().join("settings.json"));
+        let _ = s.save(&shell.settings_path());
         r
     };
 
@@ -353,13 +539,17 @@ fn check_dsh_update(app: AppHandle) {
     update::check_now(app);
 }
 
-/// 用系统默认浏览器打开当前 DSH 地址（命令与托盘共用）
+/// 用系统默认浏览器打开当前 DSH 地址（命令与托盘共用）。
+///
+/// 走 [`Shell::ready_url`] 而不是只看 token：ready_url 已处理
+/// **复用外部实例模式**（地址由 mark_foreign_ready 给定、不带 token）。
+/// 此前只查 token，复用模式下明明有可用的地址却报"后端尚未就绪"——
+/// 用户点「用浏览器打开」毫无反应，还以为程序坏了。
 pub(crate) fn open_browser_url(app: &AppHandle) -> Result<(), String> {
     let shell = app.state::<Shell>();
-    let token = shell
-        .current_token()
+    let url = shell
+        .ready_url()
         .ok_or_else(|| "当前还没有可用的访问地址：后端尚未就绪".to_string())?;
-    let url = token::build_url(shell.port(), &token);
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| format!("打开失败：{e}"))
 }
 
@@ -527,10 +717,60 @@ fn open_in_browser(app: AppHandle) -> Result<(), String> {
 /// 在文件管理器中定位数据目录（用户要"导出诊断"时最常用）
 #[tauri::command]
 fn reveal_data_dir(app: AppHandle) -> Result<(), String> {
+    reveal_data_dir_impl(&app)
+}
+
+/// 打开数据目录的实现（命令与托盘菜单共用一份）
+pub(crate) fn reveal_data_dir_impl(app: &AppHandle) -> Result<(), String> {
     let shell = app.state::<Shell>();
     let dir = shell.data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{e}"))?;
     tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|e| format!("打开失败：{e}"))
+}
+
+/// 读取后端子进程的实时输出（诊断面板展示用）。
+///
+/// 数据本来就在环形缓冲里（崩溃诊断一直依赖它），
+/// 此前 UI 拿不到——排查"后端为什么还没就绪"时用户只能干看进度条。
+pub(crate) fn backend_log_lines() -> Vec<String> {
+    logging::child_tail_snapshot()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// 恢复全部默认设置并保存（设置面板"恢复默认"按钮）。
+///
+/// 返回恢复后的配置。若恢复改变了"必须重启后端才生效"的项
+/// （端口、DSH 路径等），会像 [`update_settings`] 一样自动重启。
+#[tauri::command]
+async fn restore_default_settings(app: AppHandle) -> Result<Settings, String> {
+    let defaults = Settings::default();
+    apply_settings(&app, defaults.clone())?;
+    logging::info("已恢复默认设置", "");
+    Ok(defaults)
+}
+
+/// 读取后端子进程输出（前端诊断面板用）
+#[tauri::command]
+fn get_backend_log() -> Vec<String> {
+    backend_log_lines()
+}
+
+/// 手动触发一次壳自身的版本检查（设置面板按钮）
+#[tauri::command]
+fn check_shell_update(app: AppHandle) {
+    update::check_shell_now(app);
+}
+
+/// 打开壳自己的 Releases 页（更新横幅的「前往下载」）。
+///
+/// 必须走后端 opener：控制台 WebView 里 `window.open` 外链没有可靠的
+/// 新窗口通道（与 DSH 页面外链问题同理），绝不能让它导航控制台本身。
+#[tauri::command]
+fn open_shell_releases() -> Result<(), String> {
+    tauri_plugin_opener::open_url(update::SHELL_RELEASES_URL, None::<&str>)
+        .map_err(|e| format!("打开失败：{e}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -542,9 +782,51 @@ fn reveal_data_dir(app: AppHandle) -> Result<(), String> {
 /// 参考项目的一个实际问题是：壳退出后 DSH 的 node 进程仍在跑并占着 3080，
 /// 用户下次打开就会撞上"端口被占用"。
 pub(crate) fn cleanup_on_exit(app: &AppHandle) {
+    // 趁窗口还在，把几何记下来（隐藏到托盘的"假关闭"不走这里，
+    // 因此记录的是用户真正退出时的窗口状态）
+    persist_window_geometry(app);
     if let Some(shell) = app.try_state::<Shell>() {
         shell.begin_shutdown();
         shell.kill_owned_child();
+    }
+}
+
+/// 把主窗口当前几何写进配置（逻辑像素；最大化只记标记不记坐标）。
+///
+/// 物理像素要除以 scale_factor 才是逻辑像素——DPI 变化（换显示器、
+/// 改缩放）后误差在一两个像素量级，可接受。
+fn persist_window_geometry(app: &AppHandle) {
+    let Some(window) = app.get_window(chat::MAIN_WINDOW) else {
+        return;
+    };
+    let Ok(scale) = window.scale_factor() else {
+        return;
+    };
+    let maximized = window.is_maximized().unwrap_or(false);
+    let pos = window.outer_position().ok();
+    let size = window.inner_size().ok();
+    let (Some(pos), Some(size)) = (pos, size) else {
+        return;
+    };
+
+    let geometry = settings::WindowGeometry {
+        x: (pos.x as f64 / scale).round() as i32,
+        y: (pos.y as f64 / scale).round() as i32,
+        width: (size.width as f64 / scale).round() as u32,
+        height: (size.height as f64 / scale).round() as u32,
+        maximized,
+    };
+
+    // 只有真正变化才落盘：正常退出路径本目录里已有多处写 settings.json，
+    // 无意义的重复写既刷日志也可能与其它写路径竞争
+    let shell = app.state::<Shell>();
+    let mut s = shell.settings();
+    if s.window_geometry == Some(geometry) {
+        return;
+    }
+    s.window_geometry = Some(geometry);
+    if let Err(e) = s.save(&shell.settings_path()) {
+        logging::warn("保存窗口几何失败", e.to_string());
     }
 }
 
@@ -644,6 +926,7 @@ pub fn run() {
             save_diagnostics,
             get_settings,
             update_settings,
+            restore_default_settings,
             recheck_no_open,
             chat_set_bounds,
             chat_load,
@@ -653,7 +936,10 @@ pub fn run() {
             chat_destroy,
             open_in_browser,
             reveal_data_dir,
+            get_backend_log,
             check_dsh_update,
+            check_shell_update,
+            open_shell_releases,
         ])
         .setup(|app| {
             // ---- 托管状态 -------------------------------------------------
@@ -666,9 +952,28 @@ pub fn run() {
             // 多 WebView 模式下窗口本身**不内置** WebView，
             // 所有 WebView（控制台、聊天）都作为子视图显式添加。
             let mut window_builder = tauri::window::WindowBuilder::new(app, chat::MAIN_WINDOW)
-                .title("DSH")
+                .title(chat::MAIN_WINDOW_TITLE)
                 .inner_size(1280.0, 860.0)
                 .min_inner_size(720.0, 520.0);
+
+            // 恢复上次退出时的窗口几何（逻辑像素；`maximized` 单独处理）。
+            // 常驻托盘的工具每次都回到固定大小很烦——用户摆好的窗口就该留住。
+            let saved_geometry = app
+                .state::<Shell>()
+                .settings()
+                .window_geometry
+                .filter(|g| !g.maximized)
+                .filter(|g| g.width >= 720 && g.height >= 520)
+                .filter(|g| (-32000..=32000).contains(&g.x) && (-32000..=32000).contains(&g.y));
+            if let Some(g) = saved_geometry {
+                window_builder = window_builder
+                    .position(g.x as f64, g.y as f64)
+                    .inner_size(g.width as f64, g.height as f64);
+                logging::info(
+                    "已恢复上次退出时的窗口位置与大小",
+                    format!("({},{}) {}x{}", g.x, g.y, g.width, g.height),
+                );
+            }
 
             // 窗口图标必须**显式**设置。
             //
