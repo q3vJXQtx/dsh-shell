@@ -1,18 +1,18 @@
-//! DSH 版本检查。
+//! DSH 版本检查 + 壳自身的更新检查。
 //!
-//! # 为什么检查的是 DSH 而不是壳自己
+//! # DSH 检查为什么是主力
 //!
-//! 参考项目的 `update.rs`（623 行）做的是**壳自更新**：查它自己的
-//! GitHub Release、下载新 exe、改名替换、重启。那套代码高度依赖
-//! "有一个持续发布 exe 资产的仓库"这个前提。
-//!
-//! 本项目目前**没有远端仓库**（`git remote` 为空），照搬过来只会得到
-//! 一个永远查不到东西的空壳功能——比没有更糟，因为它会让人以为
-//! "自动更新是开着的"。
-//!
-//! 所以这里做的是真正能生效的那一半：**检查 DSH 本身有没有新版本**。
 //! DSH 是 npm 包（`@deepseek-ai/dsh`），registry 随时可查，
-//! 本地版本也能从正在用的命令问出来，对比结果立刻就有意义。
+//! 本地版本也能从正在用的命令问出来，对比结果立刻就有意义——
+//! 它是用户日常真正要升级的东西，所以放在前台（设置面板 + 托盘 + 启动自动查）。
+//!
+//! # 壳自身的检查为什么克制
+//!
+//! 壳的 Release 由 CI 在推 tag 时自动发布，检查的前提早已成立
+//! （项目早期"没有远端仓库、查了也是空壳"的理由已失效）。
+//! 但壳不常更、也不是用户痛点，所以做成**手动触发**
+//! （设置面板按钮），不并入启动自动检查——避免"每次开程序都多一个
+//! 外网请求"，也避免更新横幅的打扰面扩大。两处检查都只报告、不代为更新。
 //!
 //! # 为什么不自动执行更新
 //!
@@ -37,8 +37,27 @@ use crate::settings::Settings;
 /// DSH 的 npm 包名
 const DSH_PACKAGE: &str = "@deepseek-ai/dsh";
 
-/// npm registry 上查最新版；`%2F` 是 `/` 的转义（scoped 包必须转义）
-const REGISTRY_URL: &str = "https://registry.npmjs.org/@deepseek-ai%2Fdsh/latest";
+/// npm registry 的 dist-tags 端点；`%2F` 是 `/` 的转义（scoped 包必须转义）。
+///
+/// 此前查的是 `/latest` 版本文档端点，只能拿到正式版。dist-tags 一次给出
+/// `latest` 与 `rc` 两个指针，正好支撑"跟踪 rc 预览版"的频道设置
+/// （DSH 正在发 `0.1.5-rc.1` 这类版本，比较器已支持预发布排序）。
+const DIST_TAGS_URL: &str = "https://registry.npmjs.org/@deepseek-ai%2Fdsh/dist-tags";
+
+/// npmmirror 镜像的同款端点。
+///
+/// 与 GitHub 镜像同一条理念：代理链全部失败后，国内环境对
+/// npmmirror 直连的命中率显著更高。只作为**回退**使用——
+/// 镜像的同步有延迟，直连 registry 成功时永远优先直连。
+const DIST_TAGS_MIRROR_URL: &str =
+    "https://registry.npmmirror.com/@deepseek-ai%2Fdsh/dist-tags";
+
+/// 壳自身的 GitHub 仓库（查 latest release 用）
+const SHELL_REPO: &str = "q3vJXQtx/dsh-shell";
+
+/// 壳的 Releases 页（更新横幅「前往下载」的目标）
+pub(crate) const SHELL_RELEASES_URL: &str =
+    "https://github.com/q3vJXQtx/dsh-shell/releases";
 
 /// 常见本地代理端口（**仅 HTTP 系**）。
 ///
@@ -83,6 +102,28 @@ pub enum UpdateStatus {
 
 /// 检查结果事件名
 pub const UPDATE_EVENT: &str = "shell://update";
+
+/// 壳自身更新检查的事件名
+pub const SHELL_UPDATE_EVENT: &str = "shell://shell-update";
+
+/// 壳自身的一次检查结果（发给前端）
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ShellUpdateStatus {
+    /// 正在检查
+    Checking,
+    /// 已是最新
+    UpToDate { current: String },
+    /// 有新版本
+    Available {
+        current: String,
+        latest: String,
+        /// Releases 页地址（打开它去手动下载；壳不自动自更新）
+        url: String,
+    },
+    /// 检查失败
+    Failed { message: String },
+}
 
 /// 防重入用的「上次检查开始时刻」（毫秒时间戳；0 表示当前没有检查在跑）。
 ///
@@ -207,10 +248,14 @@ fn run_check(app: &tauri::AppHandle, interactive: bool) {
         Ok(latest) => {
             let cmp = compare_versions(&latest, &current);
             if cmp > 0 {
-                let command = format!("npm install -g {DSH_PACKAGE}@latest");
+                let command = upgrade_command();
+                let channel_note = match settings.update_channel {
+                    crate::settings::UpdateChannel::Rc => "（rc 频道）",
+                    crate::settings::UpdateChannel::Latest => "",
+                };
                 logging::info(
                     "发现 DSH 新版本",
-                    format!("本地 {current} → 最新 {latest}"),
+                    format!("本地 {current} → 最新 {latest}{channel_note}"),
                 );
                 emit(UpdateStatus::Available {
                     current,
@@ -241,7 +286,8 @@ fn run_check(app: &tauri::AppHandle, interactive: bool) {
 ///
 /// npx 候选被跳过：`npx --version` 返回的是 npx 自己的版本，不是 DSH 的；
 /// 而 npx 每次都拉最新的，本来也不存在"版本落后"一说。
-fn local_dsh_version(settings: &Settings) -> Option<String> {
+/// 诊断报告也用它回放"实际命中的 DSH 版本"，因此是 `pub(crate)`。
+pub(crate) fn local_dsh_version(settings: &Settings) -> Option<String> {
     let ctx = crate::lifecycle::CandidateContext {
         port: settings.port,
         no_open: settings.no_open,
@@ -261,8 +307,8 @@ fn local_dsh_version(settings: &Settings) -> Option<String> {
     None
 }
 
-/// 判断某个程序是不是 npx
-fn is_npx(program: &str) -> bool {
+/// 判断某个程序是不是 npx（诊断报告挑选 dump-config 候选时也要用）
+pub(crate) fn is_npx(program: &str) -> bool {
     let stem = std::path::Path::new(program)
         .file_stem()
         .map(|s| s.to_string_lossy().to_lowercase())
@@ -325,15 +371,16 @@ fn looks_like_version(s: &str) -> bool {
     parts >= 2
 }
 
-/// 查 npm registry 上的最新版本。
+/// 查 npm registry 上的最新版本（按用户设置的频道取 tag）。
 ///
 /// 代理行为由设置决定（[`crate::settings::ProxyMode`]）：
 /// - `Direct`：只直连；
 /// - `Custom`：只走用户填写的代理；
 /// - `Auto`（默认，历史行为）：直连优先，失败后依次尝试环境变量里的代理、
 ///   再探测本地常见代理端口——为了"办公室/家里网络环境不同"的同一台电脑也能用。
+///   全部失败后再回退 npmmirror 镜像直连一次（国内环境命中率显著提高）。
 fn registry_latest(settings: &Settings) -> Result<String, String> {
-    match settings.proxy_mode {
+    let result = match settings.proxy_mode {
         crate::settings::ProxyMode::Direct => fetch_latest(None).map_err(|e| {
             format!(
                 "直连失败（{e}）；当前代理设置为「直连」。\
@@ -355,14 +402,14 @@ fn registry_latest(settings: &Settings) -> Result<String, String> {
         }
         crate::settings::ProxyMode::Auto => {
             match fetch_latest(None) {
-                Ok(v) => return Ok(v),
+                Ok(tags) => return Ok(pick_tag(&tags, settings)),
                 Err(direct) => {
                     let mut tried = Vec::new();
                     for proxy in proxy_candidates() {
                         match fetch_latest(Some(&proxy)) {
-                            Ok(v) => {
+                            Ok(tags) => {
                                 logging::info("已通过代理取得 DSH 最新版本", proxy);
-                                return Ok(v);
+                                return Ok(pick_tag(&tags, settings));
                             }
                             Err(e) => tried.push(format!("{proxy}: {e}")),
                         }
@@ -397,6 +444,41 @@ fn registry_latest(settings: &Settings) -> Result<String, String> {
                     }
                 }
             }
+        }
+    };
+
+    // Auto 模式的镜像回退：代理链全挂后再试一次 npmmirror 直连。
+    // 只在 Auto 做——Direct 是用户明确要求直连 registry，
+    // Custom 是明确指定路径，都不该被"好心"地改道。
+    if result.is_err() && settings.proxy_mode == crate::settings::ProxyMode::Auto {
+        logging::info("registry 直连与代理均失败，回退 npmmirror 镜像", "");
+        match fetch_from(DIST_TAGS_MIRROR_URL, None) {
+            Ok(tags) => return Ok(pick_tag(&tags, settings)),
+            Err(e) => {
+                logging::info("npmmirror 镜像也失败了", e);
+            }
+        }
+    }
+
+    result.map(|tags| pick_tag(&tags, settings))
+}
+
+/// 按用户设置的频道从 dist-tags 里挑版本。
+fn pick_tag(tags: &serde_json::Value, settings: &Settings) -> String {
+    let latest = tags
+        .get("latest")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    match settings.update_channel {
+        crate::settings::UpdateChannel::Latest => latest,
+        crate::settings::UpdateChannel::Rc => {
+            // rc 缺失时回退 latest：有的包不发 rc，这不是错误
+            tags.get("rc")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&latest)
+                .to_string()
         }
     }
 }
@@ -445,8 +527,15 @@ fn port_is_open(port: &str) -> bool {
     }
 }
 
-/// 真正发一次请求
-fn fetch_latest(proxy: Option<&str>) -> Result<String, String> {
+/// `fetch_latest` 的别名（保持调用点语义清晰）
+fn fetch_latest(proxy: Option<&str>) -> Result<serde_json::Value, String> {
+    fetch_from(DIST_TAGS_URL, proxy)
+}
+
+/// 真正发一次 dist-tags 请求。
+///
+/// dist-tags 是**小文档**（通常几百字节），比拉整份包元数据轻得多。
+fn fetch_from(url: &str, proxy: Option<&str>) -> Result<serde_json::Value, String> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(5))
         .timeout(std::time::Duration::from_secs(8));
@@ -457,10 +546,9 @@ fn fetch_latest(proxy: Option<&str>) -> Result<String, String> {
 
     let response = builder
         .build()
-        .get(REGISTRY_URL)
-        // `/latest` 是**版本文档**端点：带 corgi（install-v1）Accept 会被
-        // registry 以 406 Not Acceptable 拒绝（corgi 只用于包文档 /pkg），
-        // 这里必须用普通 application/json——实测代理链路通了却 406 就是它。
+        .get(url)
+        // dist-tags 端点返回普通 JSON；带 corgi（install-v1）Accept 会被
+        // registry 拒绝（406）——实测代理链路通了却 406 就是它。
         .set("Accept", "application/json")
         .set("User-Agent", "dsh-shell")
         .call()
@@ -470,10 +558,123 @@ fn fetch_latest(proxy: Option<&str>) -> Result<String, String> {
         .into_json()
         .map_err(|e| format!("响应解析失败：{e}"))?;
 
-    doc.get("version")
+    if doc.get("latest").and_then(|v| v.as_str()).is_none() {
+        return Err("registry 响应里没有 latest 标签".to_string());
+    }
+    Ok(doc)
+}
+
+/// 按本机可用的包管理器给出升级命令。
+///
+/// 候选链本身就能跑起 pnpm/yarn 安装的 dsh（命令行 shim 都在 PATH 里），
+/// 那就别硬塞一句 `npm install -g`——对着 pnpm 环境念 npm 的咒语，
+/// 用户照抄执行反而会把包再装一份到 npm 的全局目录。
+/// 顺序：pnpm → yarn → npm（保底，npm 几乎总在）。
+fn upgrade_command() -> String {
+    if crate::lifecycle::which("pnpm").is_some() {
+        format!("pnpm add -g {DSH_PACKAGE}@latest")
+    } else if crate::lifecycle::which("yarn").is_some() {
+        format!("yarn global add {DSH_PACKAGE}")
+    } else {
+        format!("npm install -g {DSH_PACKAGE}@latest")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 壳自身的更新检查
+// ---------------------------------------------------------------------------
+
+/// 手动触发一次壳自身的版本检查（结果走 [`SHELL_UPDATE_EVENT`] 推给前端）。
+///
+/// 此前壳不做自更新检查的理由是"没有远端仓库"——那个前提早已不成立
+/// （origin 已指向 GitHub，CI 会在推 tag 时自动发布 Release）。
+/// 与 DSH 检查同样克制：**只报告，不代为更新**；且做成手动触发而非
+/// 启动自动查，避免"每次开程序都多一个外网请求"。
+pub fn check_shell_now(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        use tauri::Emitter;
+        let emit = |status: ShellUpdateStatus| {
+            let _ = app.emit(SHELL_UPDATE_EVENT, status);
+        };
+        emit(ShellUpdateStatus::Checking);
+
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let api = format!("https://api.github.com/repos/{SHELL_REPO}/releases/latest");
+
+        // 与 DSH 检查共用同一条代理链（Auto：直连 → 环境变量 → 本地端口）
+        let outcome = (|| -> Result<(String, String), String> {
+            let mut last_err = String::new();
+            for proxy in std::iter::once(None::<String>).chain(
+                proxy_candidates().into_iter().map(Some),
+            ) {
+                match fetch_release(&api, proxy.as_deref()) {
+                    Ok(v) => return Ok(v),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        })();
+
+        match outcome {
+            Ok((tag, url)) => {
+                let latest = tag.trim_start_matches('v').to_string();
+                if compare_versions(&latest, &current) > 0 {
+                    logging::info(
+                        "发现壳的新版本",
+                        format!("本地 {current} → 最新 {latest}（{url}）"),
+                    );
+                    emit(ShellUpdateStatus::Available {
+                        current,
+                        latest,
+                        url,
+                    });
+                } else {
+                    logging::info("壳已是最新版本", current.clone());
+                    emit(ShellUpdateStatus::UpToDate { current });
+                }
+            }
+            Err(message) => {
+                logging::warn("检查壳更新失败", message.clone());
+                emit(ShellUpdateStatus::Failed { message });
+            }
+        }
+    });
+}
+
+/// 拉 GitHub latest release，返回 `(tag_name, html_url)`。
+fn fetch_release(
+    url: &str,
+    proxy: Option<&str>,
+) -> Result<(String, String), String> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(8));
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(ureq::Proxy::new(proxy).map_err(|e| format!("代理无效：{e}"))?);
+    }
+    let response = builder
+        .build()
+        .get(url)
+        // GitHub API 强制要求 User-Agent；缺失会被 403
+        .set("User-Agent", "dsh-shell")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("{e}"))?;
+
+    let doc: serde_json::Value = response
+        .into_json()
+        .map_err(|e| format!("响应解析失败：{e}"))?;
+    let tag = doc
+        .get("tag_name")
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| "registry 响应里没有 version 字段".to_string())
+        .ok_or_else(|| "响应里没有 tag_name".to_string())?
+        .to_string();
+    let html_url = doc
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/q3vJXQtx/dsh-shell/releases")
+        .to_string();
+    Ok((tag, html_url))
 }
 
 // ---------------------------------------------------------------------------
