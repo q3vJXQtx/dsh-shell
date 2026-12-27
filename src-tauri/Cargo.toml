@@ -1,6 +1,6 @@
 [package]
 name = "dsh-shell"
-version = "0.3.0"
+version = "0.3.1"
 description = "DSH Desktop Shell - a diagnostics-first Windows shell for DeepSeek Harness"
 authors = ["dsh-shell"]
 edition = "2021"

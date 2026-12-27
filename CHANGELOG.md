@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+> v0.3.0 之后 main 上的全部打磨，此前未进入 v0.3.0 tag 的构建。
+
 ### Added
 
 - **鲸鱼品牌全线统一** —— 顶栏品牌标与「关于」页徽标改用与任务栏/
@@ -167,7 +171,8 @@
 - 访问 token 仅存在于内存，日志与诊断报告一律打码
 - Tauri capability 最小授权 + 运行时守卫测试锁定（详见 `docs/DESIGN.md`）
 
-[Unreleased]: https://github.com/q3vJXQtx/dsh-shell/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/q3vJXQtx/dsh-shell/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/q3vJXQtx/dsh-shell/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/q3vJXQtx/dsh-shell/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/q3vJXQtx/dsh-shell/releases/tag/v0.2.0
 [0.1.0]: https://github.com/q3vJXQtx/dsh-shell/releases/tag/v0.1.0
