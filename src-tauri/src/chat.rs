@@ -218,6 +218,9 @@ pub fn load(app: &tauri::AppHandle, chat: &ChatView, url: &str) -> Result<(), St
     // 返回 `Deny` 是刻意的——绝不允许 DSH 页面在应用内弹出新窗口，
     // 否则用户的浏览上下文会被一个没有地址栏、退不回去的窗口劫走。
     let opener_app = app.clone();
+    // 页面加载完成事件发给前端：加载层（转圈）据此撤掉，
+    // 否则前端只能瞎猜"页面好了没"。
+    let page_load_app = app.clone();
 
     let builder = WebviewBuilder::new(CHAT_LABEL, WebviewUrl::External(parsed.clone()))
         // 链接右键菜单 +（可选的）GitHub 镜像，只注入给聊天视图，
@@ -248,14 +251,16 @@ pub fn load(app: &tauri::AppHandle, chat: &ChatView, url: &str) -> Result<(), St
         // 页面加载的成败同样要落日志：模块文档里说的"白屏"如果只是
         // 不显示、却没有任何记录，排障就只能靠猜。
         // 这里 URL 先打码，日志会被导出。
-        .on_page_load(|_wv, payload| {
+        .on_page_load(move |_wv, payload| {
             let url = crate::token::mask_url(&payload.url().to_string());
             match payload.event() {
                 tauri::webview::PageLoadEvent::Started => {
                     crate::logging::info("DSH 页面开始加载", url)
                 }
                 tauri::webview::PageLoadEvent::Finished => {
-                    crate::logging::info("DSH 页面加载完成", url)
+                    crate::logging::info("DSH 页面加载完成", url.clone());
+                    use tauri::Emitter;
+                    let _ = page_load_app.emit("shell://chat-page-loaded", ());
                 }
             }
         });
@@ -326,6 +331,9 @@ fn navigate_detached(app: &tauri::AppHandle, url: &tauri::Url) -> Result<(), Str
         .map(|s| s.settings().gh_mirror)
         .unwrap_or(true);
     let opener_app = app.clone();
+    // 与主路径相同：加载完成要发事件给前端（撤加载层），且成败落日志——
+    // 降级窗口此前连 on_page_load 都没配，"白屏发生在降级模式"时日志零记录。
+    let page_load_app = app.clone();
 
     WebviewWindowBuilder::new(app, "dsh-chat", WebviewUrl::External(url.clone()))
         // 标题刻意与主窗口不同：单实例唤回按标题 `FindWindowW("DSH")`，
@@ -355,6 +363,19 @@ fn navigate_detached(app: &tauri::AppHandle, url: &tauri::Url) -> Result<(), Str
                 }
             });
             tauri::webview::NewWindowResponse::Deny
+        })
+        .on_page_load(move |_wv, payload| {
+            let url = crate::token::mask_url(&payload.url().to_string());
+            match payload.event() {
+                tauri::webview::PageLoadEvent::Started => {
+                    crate::logging::info("DSH 页面开始加载（独立窗口）", url)
+                }
+                tauri::webview::PageLoadEvent::Finished => {
+                    crate::logging::info("DSH 页面加载完成（独立窗口）", url);
+                    use tauri::Emitter;
+                    let _ = page_load_app.emit("shell://chat-page-loaded", ());
+                }
+            }
         })
         .build()
         .map_err(|e| format!("打开独立窗口失败：{e}"))?;

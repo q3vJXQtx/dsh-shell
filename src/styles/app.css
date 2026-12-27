@@ -148,18 +148,17 @@ textarea {
   letter-spacing: 0.02em;
 }
 
-/* 品牌小徽标：圆角方块 + 首字，纯 CSS 实现，无需额外资源 */
+/* 品牌鲸鱼徽标：复用应用同款鲸鱼图（128px 源图缩到 20px 渲染，质量足够），
+   与任务栏/安装包图标同源，全线统一 */
 .brand-logo {
   width: 20px;
   height: 20px;
   border-radius: 6px;
-  background: linear-gradient(135deg, var(--accent), #7bb0ff);
-  color: #fff;
-  display: grid;
-  place-items: center;
-  font-size: 12px;
-  font-weight: 700;
+  object-fit: cover;
   box-shadow: var(--shadow-sm);
+  /* 深浅色主题下都微微提亮边缘，避免与背景糊在一起 */
+  outline: 1px solid var(--border);
+  outline-offset: -1px;
 }
 
 .header .spacer {
@@ -275,6 +274,39 @@ button.labeled:hover:not(:disabled) {
   overflow: auto;
   background: var(--bg);
   padding: 32px 36px;
+}
+
+/* 聊天页加载层：原生 WebView 已隐藏，这里盖在 chat-host 上方。
+   出现于每次导航 DSH 页面，收到 on_page_load Finished 事件后撤掉。 */
+.chat-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  background: var(--bg);
+  z-index: 5;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.chat-loading-spin {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 3px solid var(--accent-soft);
+  border-top-color: var(--accent);
+  animation: spin 0.9s linear infinite;
+}
+
+.chat-loading-hint {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  max-width: 380px;
+  text-align: center;
+  line-height: 1.6;
 }
 
 /* ---------- 通用控件 ---------- */
@@ -1055,13 +1087,11 @@ input[type="number"]:focus {
   height: 56px;
   margin: 0 auto 12px;
   border-radius: 16px;
-  background: linear-gradient(135deg, var(--accent), #7bb0ff);
-  display: grid;
-  place-items: center;
-  color: #fff;
-  font-size: 26px;
-  font-weight: 700;
+  object-fit: cover;
+  display: block;
   box-shadow: var(--shadow-md);
+  outline: 1px solid var(--border);
+  outline-offset: -1px;
 }
 
 .about-name {

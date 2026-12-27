@@ -8,6 +8,7 @@ import type {
   ProxyMode,
 } from "../types";
 import { PROXY_MODE_OPTIONS } from "../types";
+import whaleUrl from "../assets/whale.png";
 import {
   IconDatabase,
   IconFileText,
@@ -620,7 +621,7 @@ export default function SettingsPanel({
               <p className="page-desc">版本、源码与更新。</p>
 
               <div className="about-card">
-                <div className="about-logo">D</div>
+                <img className="about-logo" src={whaleUrl} alt="DSH Shell 鲸鱼图标" draggable={false} />
                 <div className="about-name">DSH Shell</div>
                 <div className="about-ver">
                   <span className="ver-pill">v{version}</span>

@@ -20,6 +20,7 @@ import {
   IconSettings,
   IconStop,
 } from "./Icons";
+import whaleUrl from "./assets/whale.png";
 import type {
   BackendState,
   Bounds,
@@ -118,6 +119,12 @@ export default function App() {
   const hostRef = useRef<HTMLDivElement>(null);
   /** 已经加载到聊天视图里的 URL，避免重复导航 */
   const loadedUrl = useRef<string | null>(null);
+  /**
+   * DSH 页面是否已完成加载（Rust 的 on_page_load Finished 发事件告知）。
+   * 未完成期间隐藏原生子 WebView、显示加载层——原生 WebView 永远盖在
+   * DOM 之上，不隐藏的话加载层根本看不见。
+   */
+  const [chatPageReady, setChatPageReady] = useState(false);
 
   // ---- 快照刷新（轮询降频） ----------------------------------------------
   //
@@ -180,6 +187,14 @@ export default function App() {
       unlistenUpdate = fn;
     });
 
+    // 聊天页面加载完成（Rust on_page_load Finished）：撤掉加载层
+    let unlistenPageLoaded: (() => void) | undefined;
+    void listen("shell://chat-page-loaded", () => {
+      setChatPageReady(true);
+    }).then((fn) => {
+      unlistenPageLoaded = fn;
+    });
+
     // 壳自身版本检查结果（设置面板手动触发）
     void listen<ShellUpdateStatus>("shell://shell-update", (e) => {
       setShellUpdate(e.payload);
@@ -194,6 +209,7 @@ export default function App() {
       unlistenPanel?.();
       unlistenUpdate?.();
       unlistenShellUpdate?.();
+      unlistenPageLoaded?.();
     };
   }, [refresh]);
 
@@ -237,22 +253,30 @@ export default function App() {
         loadedUrl.current = null;
         void invoke("chat_destroy");
       }
+      setChatPageReady(false);
       return;
     }
     if (loadedUrl.current === readyUrl) return;
     loadedUrl.current = readyUrl;
+    // 重新导航即视为"页面未就绪"：加载层出现，等 Finished 事件撤掉。
+    // 15 秒兜底：万一事件丢失（比如走了极端的降级路径），不至于卡死加载层。
+    setChatPageReady(false);
+    const fallback = window.setTimeout(() => setChatPageReady(true), 15_000);
     reportBounds();
-    void invoke("chat_load", { url: readyUrl });
+    void invoke("chat_load", { url: readyUrl }).finally(() => {
+      window.clearTimeout(fallback);
+    });
+    return () => window.clearTimeout(fallback);
   }, [readyUrl, reportBounds]);
 
-  // ---- 打开面板时隐藏原生视图 --------------------------------------------
+  // ---- 打开面板或页面未加载完时隐藏原生视图 -------------------------------
   //
-  // 原生子 WebView 永远绘制在 DOM 之上，CSS 的 z-index 对它无效。
-  // 因此面板打开时必须把原生视图隐藏，关闭后再恢复。
+  // 原生子 WebView 永远绘制在 DOM 之上，CSS 的 z-index 对它无效：
+  // 抽屉要显示、加载层要显示，都必须先把原生视图藏起来。
   const overlayOpen = diagOpen || settingsOpen;
   useEffect(() => {
-    void invoke(overlayOpen ? "chat_hide" : "chat_show");
-  }, [overlayOpen]);
+    void invoke(overlayOpen || !chatPageReady ? "chat_hide" : "chat_show");
+  }, [overlayOpen, chatPageReady]);
 
   // ---- 操作 --------------------------------------------------------------
   const restart = useCallback(() => {
@@ -412,9 +436,7 @@ export default function App() {
           窗口控制按钮集中最右，系统标题栏已被 decorations:false 移除。 */}
       <header className="header" data-tauri-drag-region>
         <span className="brand" data-tauri-drag-region>
-          <span className="brand-logo" aria-hidden="true">
-            D
-          </span>
+          <img className="brand-logo" src={whaleUrl} alt="" draggable={false} />
           DSH
         </span>
         <StatusBadge state={state} />
@@ -551,6 +573,19 @@ export default function App() {
       <div className="main">
         {/* 原生子 WebView 覆盖在这块区域上；这里只负责提供尺寸 */}
         <div className="chat-host" ref={hostRef} />
+
+        {/* 页面加载层：原生 WebView 已被 chat_hide 隐藏，这里才看得见。
+            出现时机 = 每次导航 DSH 页面；撤掉时机 = Rust 的
+            on_page_load Finished 事件（或 15 秒兜底）。 */}
+        {isReady && readyUrl && !chatPageReady && (
+          <div className="chat-loading">
+            <span className="chat-loading-spin" aria-hidden="true" />
+            <span>正在加载 DSH 页面…</span>
+            <span className="chat-loading-hint">
+              首次加载可能较慢；若长时间停留在此，可点「诊断」查看后端输出
+            </span>
+          </div>
+        )}
 
         {!isReady && (
           <div className="overlay">
